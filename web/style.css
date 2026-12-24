@@ -2940,6 +2940,7 @@ body.hide-git-gutter .g-git, body.hide-git-gutter [class*="git-"] { display: non
 .pr-comment-mark {
   display: inline-flex; align-items: center; margin-right: 4px; color: var(--accent-fg); cursor: pointer; flex: none;
 }
+.pr-comment-mark.resolved { color: var(--faint); opacity: 0.7; }
 .pr-comment-mark svg { display: block; }
 .pr-comment-mark:hover { transform: scale(1.15); }
 
@@ -2992,6 +2993,22 @@ body.hide-git-gutter .g-git, body.hide-git-gutter [class*="git-"] { display: non
   border: 1px solid var(--line); border-radius: var(--r-lg); padding: 8px 10px; background: var(--bg);
   display: flex; flex-direction: column; gap: 6px;
 }
+.pr-comment-thread.resolved { opacity: 0.72; }
+.pr-comment-thread.resolved.open { opacity: 1; }
+.pr-resolved-badge {
+  flex: none; font: 600 10px var(--ui); text-transform: uppercase; letter-spacing: 0.03em;
+  color: var(--ok, #3fb950); background: var(--bg4); border: 1px solid var(--line);
+  border-radius: var(--r); padding: 1px 6px;
+}
+.pr-thread-resolve-btn {
+  flex: none; margin-left: auto; font: 500 11px var(--ui); color: var(--fg);
+  background: var(--bg4); border: 1px solid var(--line); border-radius: var(--r);
+  padding: 2px 8px; cursor: pointer;
+}
+.pr-thread-resolve-btn:hover:not(:disabled) {
+  border-color: var(--accent); color: var(--accent-fg);
+}
+.pr-thread-resolve-btn:disabled { opacity: 0.5; cursor: default; }
 .pr-issue-comment,
 .pr-comment-card {
   border: 1px solid var(--line); border-radius: var(--r-lg); padding: 8px 10px;

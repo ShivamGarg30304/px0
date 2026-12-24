@@ -162,6 +162,7 @@ px0 is structured into decoupled core files and modular `internal/` packages:
 | `/api/pr/existing-comments` | `GET` | Fetch existing published review comments from forge API            | JSON array of comments                     |
 | `/api/pr/comments/issue` | `POST` | Post a top-level conversation comment to the PR                        | JSON (`{ok: true}`)                        |
 | `/api/pr/comments/review-reply` | `POST` | Reply to an existing PR review comment thread                  | JSON (`{ok: true}`)                        |
+| `/api/pr/comments/resolve` | `POST` | Resolve or unresolve an inline PR review comment thread             | JSON (`{ok, threadId, resolved}`)          |
 | `/api/pr/merge-status`| `GET`  | Fetch PR mergeability status and allowed merge methods                  | JSON (`{canMerge, state, methods, ...}`)   |
 | `/api/pr/merge`       | `POST` | Merge PR using chosen method (`merge`, `squash`, `rebase`)              | JSON (`{merged, message, sha}`)            |
 | `/api/pr/merge-message` | `POST`| Dispatch harness to generate PR merge/squash message                    | JSON job snapshot                          |

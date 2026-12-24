@@ -180,6 +180,7 @@ The table shows where each forge differs. Details follow.
 | Review submitted as | one review | separate threads + approval | one review | separate comments + approval |
 | Request Changes | native | comment + withdrawn approval | native | native |
 | Threaded replies | yes | yes | same-line comments | yes |
+| Resolve conversations | yes | yes | no | yes |
 | Conflicts known in advance | yes | yes | yes | yes (from diffstat) |
 | Protection rules known in advance | yes | yes | no (shown when merge is refused) | no (shown when merge is refused) |
 | Merge pinned to reviewed commit | by the forge | by the forge | by the forge | checked by px0 just before |
@@ -192,7 +193,7 @@ The table shows where each forge differs. Details follow.
 
 **Gitea / Forgejo**
 - **Review submission** works like GitHub's: one review that carries every draft and the verdict.
-- **Replies**: Gitea's API has no reply-to-comment call. A reply is a new comment on the same line, which Gitea's own UI shows in the same conversation. Gitea doesn't report which side of the diff a comment is on, so existing comments are shown on the new side.
+- **Replies**: Gitea's API has no reply-to-comment call. A reply is a new comment on the same line, which Gitea's own UI shows in the same conversation. Gitea doesn't report which side of the diff a comment is on, so existing comments are shown on the new side. Resolving review conversations is not exposed by Gitea's REST API, so the Resolve button is hidden on Gitea PRs.
 - **Merge status** is only "mergeable or not". Draft PRs are recognized by their title prefix (`WIP:`, `Draft:`, ...). Branch protection isn't reported in advance; it shows up as the merge being refused, with Gitea's reason.
 - **Merge methods** follow the repository settings. When rebase is disabled but fast-forward-only is enabled, **Rebase and merge** uses fast-forward-only.
 

@@ -1172,6 +1172,9 @@ func TestGiteaProvider(t *testing.T) {
 	if _, err := g.ReplyToReviewComment(ctx, tg, "tok", 80, "ack"); err != nil {
 		t.Fatal(err)
 	}
+	if err := g.ResolveReviewThread(ctx, tg, "tok", "70", true); !errors.Is(err, ErrResolveUnsupported) {
+		t.Errorf("gitea resolve = %v, want ErrResolveUnsupported", err)
+	}
 	last := rc.bodies[len(rc.bodies)-1]
 	if c := last["comments"].([]any)[0].(map[string]any); c["path"] != "a.go" || c["new_position"] != float64(4) || last["event"] != "COMMENT" {
 		t.Errorf("reply payload = %v", last)
@@ -1242,17 +1245,19 @@ func bbRoutes(extra map[string]func(http.ResponseWriter, *http.Request)) map[str
 func TestBitbucketProvider(t *testing.T) {
 	comments := `{"values":[
 		{"id":1,"content":{"raw":"general"},"user":{"nickname":"bo"},"created_on":"2026-01-01"},
-		{"id":2,"content":{"raw":"on a line"},"user":{"nickname":"bo"},"inline":{"path":"a.go","to":7,"from":null}},
+		{"id":2,"content":{"raw":"on a line"},"user":{"nickname":"bo"},"inline":{"path":"a.go","to":7,"from":null},"resolution":{"type":"comment_resolution"}},
 		{"id":3,"content":{"raw":"reply"},"user":{"nickname":"ana"},"parent":{"id":2},"inline":{"path":"a.go","to":7}},
 		{"id":4,"content":{"raw":"reply to reply"},"user":{"nickname":"bo"},"parent":{"id":3}},
 		{"id":5,"content":{"raw":""},"deleted":true}
 	],"next":""}`
 	rc, tg := fakeBitbucket(t, bbRoutes(map[string]func(http.ResponseWriter, *http.Request){
-		"GET /2.0/repositories/ws/r/pullrequests/9/comments":         reply(200, comments),
-		"POST /2.0/repositories/ws/r/pullrequests/9/comments":        reply(201, `{"id":50,"content":{"raw":"x"}}`),
-		"POST /2.0/repositories/ws/r/pullrequests/9/approve":         reply(200, `{}`),
-		"POST /2.0/repositories/ws/r/pullrequests/9/request-changes": reply(200, `{}`),
-		"POST /2.0/repositories/ws/r/pullrequests/9/merge":           reply(200, `{"merge_commit":{"hash":"m1"}}`),
+		"GET /2.0/repositories/ws/r/pullrequests/9/comments":             reply(200, comments),
+		"POST /2.0/repositories/ws/r/pullrequests/9/comments":            reply(201, `{"id":50,"content":{"raw":"x"}}`),
+		"POST /2.0/repositories/ws/r/pullrequests/9/comments/2/resolve":  reply(200, `{"type":"comment_resolution"}`),
+		"DELETE /2.0/repositories/ws/r/pullrequests/9/comments/2/resolve": reply(204, ``),
+		"POST /2.0/repositories/ws/r/pullrequests/9/approve":             reply(200, `{}`),
+		"POST /2.0/repositories/ws/r/pullrequests/9/request-changes":     reply(200, `{}`),
+		"POST /2.0/repositories/ws/r/pullrequests/9/merge":               reply(200, `{"merge_commit":{"hash":"m1"}}`),
 	}))
 	b := &BitbucketProvider{}
 	ctx := context.Background()
@@ -1272,7 +1277,9 @@ func TestBitbucketProvider(t *testing.T) {
 	if err != nil || len(issue) != 1 || len(review) != 3 {
 		t.Fatalf("comments: %+v %+v %v", issue, review, err)
 	}
-	if review[0].Line != 7 || review[0].Side != "RIGHT" || review[1].InReplyTo != 2 || review[2].InReplyTo != 2 || review[2].Path != "a.go" {
+	if review[0].Line != 7 || review[0].Side != "RIGHT" || review[0].ThreadID != "2" || !review[0].Resolved ||
+		review[1].InReplyTo != 2 || review[1].ThreadID != "2" || !review[1].Resolved ||
+		review[2].InReplyTo != 2 || review[2].Path != "a.go" {
 		t.Errorf("threads = %+v", review)
 	}
 
@@ -1292,6 +1299,16 @@ func TestBitbucketProvider(t *testing.T) {
 	}
 	if p := rc.bodies[len(rc.bodies)-1]["parent"].(map[string]any); p["id"] != float64(3) {
 		t.Errorf("reply parent = %v", p)
+	}
+
+	if err := b.ResolveReviewThread(ctx, tg, "tok", "2", true); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if err := b.ResolveReviewThread(ctx, tg, "tok", "2", false); err != nil {
+		t.Fatalf("unresolve: %v", err)
+	}
+	if got := rc.writes[len(rc.writes)-2:]; got[0] != "POST /2.0/repositories/ws/r/pullrequests/9/comments/2/resolve" || got[1] != "DELETE /2.0/repositories/ws/r/pullrequests/9/comments/2/resolve" {
+		t.Errorf("resolve writes = %v", got)
 	}
 
 	res, err := b.Merge(ctx, tg, "tok", PRMergeRequest{Method: MergeMethodRebase, HeadSHA: bbFull, Title: "ignored"})
@@ -1550,9 +1567,11 @@ func (f *fakeGitLab) handler(t *testing.T) http.Handler {
 		case r.Method == http.MethodGet && path == mr+"/discussions":
 			io.WriteString(w, `[
 				{"id":"d1","notes":[{"id":11,"body":"general","author":{"username":"bo"}}]},
-				{"id":"d2","notes":[{"id":21,"body":"on a line","author":{"username":"bo"},"position":{"position_type":"text","new_path":"a.go","new_line":7}},
-				                    {"id":22,"body":"reply","author":{"username":"ana"}}]},
+				{"id":"d2","notes":[{"id":21,"body":"on a line","resolvable":true,"resolved":false,"author":{"username":"bo"},"position":{"position_type":"text","new_path":"a.go","new_line":7}},
+				                    {"id":22,"body":"reply","resolvable":true,"resolved":false,"author":{"username":"ana"}}]},
 				{"id":"d3","notes":[{"id":31,"body":"added 2 commits","system":true}]}]`)
+		case r.Method == http.MethodPut && path == mr+"/discussions/d2":
+			io.WriteString(w, `{"id":"d2"}`)
 		case r.Method == http.MethodPost && path == mr+"/discussions":
 			if f.failPos {
 				w.WriteHeader(http.StatusBadRequest)
@@ -1626,8 +1645,15 @@ func TestGitLabComments(t *testing.T) {
 		t.Errorf("issue = %+v", issue)
 	}
 	if len(review) != 2 || review[0].Path != "a.go" || review[0].Line != 7 || review[0].Side != "RIGHT" ||
-		review[1].InReplyTo != 21 || review[1].Path != "a.go" || review[1].Line != 7 {
+		review[0].ThreadID != "d2" || review[0].Resolved ||
+		review[1].InReplyTo != 21 || review[1].ThreadID != "d2" || review[1].Path != "a.go" || review[1].Line != 7 {
 		t.Errorf("review = %+v", review)
+	}
+	if err := g.ResolveReviewThread(context.Background(), tg, "tok", "d2", true); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if f.writes[len(f.writes)-1] != "PUT /discussions/d2" || f.bodies[len(f.bodies)-1]["resolved"] != true {
+		t.Errorf("resolve = %v %v", f.writes, f.bodies)
 	}
 	c, err := g.ReplyToReviewComment(context.Background(), tg, "tok", 22, "thanks")
 	if err != nil || c.InReplyTo != 21 || c.Path != "a.go" {
@@ -1706,5 +1732,119 @@ func TestGitLabMerge(t *testing.T) {
 	f.mergeErr = http.StatusMethodNotAllowed
 	if _, err := g.Merge(context.Background(), tg, "tok", PRMergeRequest{Method: MergeMethodMerge}); !errors.Is(err, ErrPRNotMergeable) {
 		t.Errorf("405: %v", err)
+	}
+}
+
+func TestGitHubCommentsAndResolveThread(t *testing.T) {
+	orig := githubHTTPClient.Transport
+	defer func() { githubHTTPClient.Transport = orig }()
+
+	var graphqlQueries []string
+	var graphqlVars []map[string]any
+	gqlErr := ""
+	githubHTTPClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == "/repos/o/r/issues/7/comments":
+			body = `[{"id":1,"body":"hi","created_at":"2026-01-01T00:00:00Z","html_url":"https://github.com/o/r/pull/7#issuecomment-1","user":{"login":"ana"}}]`
+		case req.Method == http.MethodGet && req.URL.Path == "/repos/o/r/pulls/7/comments":
+			body = `[
+				{"id":101,"body":"nit","path":"a.go","line":12,"side":"RIGHT","created_at":"2026-01-01T00:01:00Z","html_url":"https://github.com/o/r/pull/7#discussion_r101","user":{"login":"ana"}},
+				{"id":102,"body":"fixed","path":"a.go","line":12,"side":"RIGHT","in_reply_to_id":101,"created_at":"2026-01-01T00:02:00Z","html_url":"https://github.com/o/r/pull/7#discussion_r102","user":{"login":"bo"}}
+			]`
+		case req.Method == http.MethodPost && req.URL.Path == "/graphql":
+			var payload struct {
+				Query     string         `json:"query"`
+				Variables map[string]any `json:"variables"`
+			}
+			_ = json.NewDecoder(req.Body).Decode(&payload)
+			graphqlQueries = append(graphqlQueries, payload.Query)
+			graphqlVars = append(graphqlVars, payload.Variables)
+			if gqlErr != "" {
+				body = `{"errors":[{"message":"` + gqlErr + `"}]}`
+			} else if strings.Contains(payload.Query, "reviewThreads") {
+				body = `{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[{"id":"PRRT_1","isResolved":true,"comments":{"nodes":[{"databaseId":101}]}}]}}}}}`
+			} else {
+				body = `{"data":{"resolveReviewThread":{"thread":{"id":"PRRT_1","isResolved":true}}}}`
+			}
+		default:
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("not found")), Header: make(http.Header)}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})
+
+	g := &GitHubProvider{}
+	tg := PRTarget{Provider: "github", Host: "github.com", Owner: "o", Repo: "r", Number: 7}
+	issue, review, err := g.FetchComments(context.Background(), tg, "tok")
+	if err != nil || len(issue) != 1 || len(review) != 2 {
+		t.Fatalf("FetchComments = (%+v, %+v, %v)", issue, review, err)
+	}
+	if review[0].ThreadID != "PRRT_1" || !review[0].Resolved || review[1].ThreadID != "PRRT_1" || !review[1].Resolved {
+		t.Errorf("review thread metadata not attached: %+v", review)
+	}
+
+	if err := g.ResolveReviewThread(context.Background(), tg, "tok", "PRRT_1", true); err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if !strings.Contains(graphqlQueries[len(graphqlQueries)-1], "resolveReviewThread") || graphqlVars[len(graphqlVars)-1]["id"] != "PRRT_1" {
+		t.Errorf("resolve query = %q vars = %v", graphqlQueries[len(graphqlQueries)-1], graphqlVars[len(graphqlVars)-1])
+	}
+
+	if err := g.ResolveReviewThread(context.Background(), tg, "tok", "PRRT_1", false); err != nil {
+		t.Fatalf("unresolve failed: %v", err)
+	}
+	if !strings.Contains(graphqlQueries[len(graphqlQueries)-1], "unresolveReviewThread") {
+		t.Errorf("unresolve query = %q", graphqlQueries[len(graphqlQueries)-1])
+	}
+
+	gqlErr = "Resource not accessible by integration"
+	if err := g.ResolveReviewThread(context.Background(), tg, "tok", "PRRT_1", true); err == nil || !strings.Contains(err.Error(), gqlErr) {
+		t.Errorf("expected graphql error, got %v", err)
+	}
+}
+
+func TestHandlePRReviewThreadResolve(t *testing.T) {
+	orig := githubHTTPClient.Transport
+	defer func() { githubHTTPClient.Transport = orig }()
+	githubHTTPClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"data":{"resolveReviewThread":{"thread":{"id":"PRRT_1","isResolved":true}}}}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	s, _ := newTestServer(t)
+	s.pr = &prSession{
+		provider: &GitHubProvider{},
+		target:   PRTarget{Provider: "github", Host: "github.com", Owner: "o", Repo: "r", Number: 7},
+		meta:     PRMeta{Number: 7},
+	}
+
+	// Read-only session without token is refused.
+	if w := postJSON(t, s, "/api/pr/comments/resolve", `{"threadId":"PRRT_1","resolved":true}`); w.Code != http.StatusForbidden {
+		t.Fatalf("without token: status = %d, want 403 (%s)", w.Code, w.Body)
+	}
+
+	s.pr.token = "tok"
+	// Empty threadId is rejected.
+	if w := postJSON(t, s, "/api/pr/comments/resolve", `{"threadId":"  ","resolved":true}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("blank threadId: status = %d, want 400 (%s)", w.Code, w.Body)
+	}
+
+	// Valid request succeeds.
+	w := postJSON(t, s, "/api/pr/comments/resolve", `{"threadId":"PRRT_1","resolved":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resolve: status = %d, body = %s", w.Code, w.Body)
+	}
+	var res map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res["ok"] != true || res["threadId"] != "PRRT_1" || res["resolved"] != true {
+		t.Errorf("unexpected response: %s", w.Body)
+	}
+
+	// Unsupported forge returns 501.
+	s.pr.provider = &GiteaProvider{}
+	if w := postJSON(t, s, "/api/pr/comments/resolve", `{"threadId":"70","resolved":true}`); w.Code != http.StatusNotImplemented {
+		t.Fatalf("gitea resolve: status = %d, want 501 (%s)", w.Code, w.Body)
 	}
 }
