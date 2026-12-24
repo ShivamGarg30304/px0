@@ -305,6 +305,7 @@ async function submitReview(event) {
     showToast('✓', event === 'APPROVE' ? 'Review approved'
       : event === 'REQUEST_CHANGES' ? 'Changes requested'
       : 'Review comment submitted');
+    refreshExistingComments();
     refreshMergeStatus(); // an approval can be what branch protection was waiting for
   } catch (e) {
     showToast('!', e.message || 'Could not submit review');
@@ -531,9 +532,10 @@ function renderMarkersForActiveDoc() {
     el.classList.toggle('pr-has-comment', !!drafts || !!existing);
     if (!drafts && !existing) continue;
     const badge = document.createElement('span');
-    badge.className = 'pr-comment-mark';
+    const allResolved = !drafts && !!existing?.length && existing.every(c => c.resolved);
+    badge.className = 'pr-comment-mark' + (allResolved ? ' resolved' : '');
     const count = (existing?.length || 0) + (drafts?.length || 0);
-    badge.title = 'View ' + count + ' comment' + (count === 1 ? '' : 's');
+    badge.title = 'View ' + count + ' comment' + (count === 1 ? '' : 's') + (allResolved ? ' (resolved)' : '');
     badge.innerHTML = COMMENT_ICON;
     badge.addEventListener('click', e => {
       e.stopPropagation();
@@ -624,6 +626,12 @@ function wireCommentsPanel() {
       openFile(loc.dataset.path, { line: +loc.dataset.line });
       return;
     }
+    const resolveBtn = e.target.closest('.pr-thread-resolve-btn');
+    if (resolveBtn) {
+      e.stopPropagation();
+      toggleThreadResolve(resolveBtn);
+      return;
+    }
     const delBtn = e.target.closest('.pr-comment-delete-btn');
     if (delBtn) {
       deleteDraft(+delBtn.dataset.draftId);
@@ -662,6 +670,11 @@ async function sendThreadReply(row) {
   if (btn) btn.disabled = true;
   try {
     const c = await apiPostJson('/api/pr/comments/review-reply', { commentId, body });
+    const parent = reviewComments.find(x => x.id === commentId || (x.inReplyTo === commentId));
+    if (parent && !c.threadId && parent.threadId) {
+      c.threadId = parent.threadId;
+      c.resolved = !!parent.resolved;
+    }
     reviewComments.push(c);
     renderCommentsPanel();
     renderMarkersForActiveDoc();
@@ -670,6 +683,35 @@ async function sendThreadReply(row) {
     showToast('!', e.message || 'Could not reply');
   } finally {
     if (btn) btn.disabled = false;
+  }
+}
+
+async function toggleThreadResolve(btn) {
+  if (!btn || btn.disabled) return;
+  if (meta?.readOnly) {
+    nudgeForgeToken('to resolve comments');
+    return;
+  }
+  const threadId = btn.dataset.threadId || '';
+  if (!threadId) return;
+  const nextResolved = btn.dataset.resolved !== 'true';
+  const accKey = btn.dataset.acc || '';
+  btn.disabled = true;
+  btn.textContent = nextResolved ? 'Resolving…' : 'Unresolving…';
+  try {
+    await apiPostJson('/api/pr/comments/resolve', { threadId, resolved: nextResolved });
+    for (const c of reviewComments) {
+      if (c.threadId === threadId) c.resolved = nextResolved;
+    }
+    if (nextResolved && accKey) expandedKeys.delete(accKey);
+    renderCommentsPanel();
+    renderMarkersForActiveDoc();
+    refreshMergeStatus(); // branch protection may require resolved conversations
+    showToast('✓', nextResolved ? 'Conversation resolved' : 'Conversation unresolved');
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = nextResolved ? 'Resolve' : 'Unresolve';
+    showToast('!', e.message || 'Could not update conversation');
   }
 }
 
@@ -692,7 +734,8 @@ function revealThreadInPanel(key) {
   const panel = $('#pr-comments-panel');
   panel?.classList.remove('collapsed');
   layout(); render();
-  const el = $('#pr-comments-list')?.querySelector('[data-thread-key="' + CSS.escape(key) + '"]');
+  const sel = '[data-thread-key="' + CSS.escape(key) + '"]';
+  const el = $('#pr-comments-list')?.querySelector(sel + ':not(.resolved)') || $('#pr-comments-list')?.querySelector(sel);
   if (!el) return;
   if (!el.classList.contains('open')) toggleAccordion(el);
   el.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -748,24 +791,32 @@ function threadHtml(path, t, key) {
   const itemsHtml = sortedExisting.map(reviewCommentCardHtml).join('');
   const draftsHtml = t.drafts.map(draftCardHtml).join('');
   const canReply = !!root;
+  const threadId = root?.threadId || '';
+  const resolved = !!root?.resolved;
   const replyRow = canReply
     ? '<div class="pr-comment-reply-row" data-reply-to="' + root.id + '">' +
       '<textarea class="pr-review-body reply-input" rows="1" spellcheck="false" autocomplete="off" placeholder="Reply..."></textarea>' +
       '<button class="footer-btn reply-send">Reply</button>' +
       '</div>'
     : '';
-  const accKey = 'thread:' + key;
+  const accKey = 'thread:' + (threadId || key);
   const open = expandedKeys.has(accKey);
   const total = sortedExisting.length + t.drafts.length;
   const countBadge = total > 1 ? '<span class="acc-count">' + total + '</span>' : '';
+  const resolvedBadge = resolved ? '<span class="pr-resolved-badge">Resolved</span>' : '';
+  const resolveBtn = threadId
+    ? '<button type="button" class="pr-thread-resolve-btn" data-thread-id="' + esc(threadId) + '" data-resolved="' + (resolved ? 'true' : 'false') + '" data-acc="' + esc(accKey) + '" title="' + (resolved ? 'Reopen this conversation' : 'Mark this conversation resolved') + '">' + (resolved ? 'Unresolve' : 'Resolve') + '</button>'
+    : '';
   const preview = root ? root.body : (t.drafts[0]?.body || '');
-  return '<div class="pr-comment-thread acc-item' + (open ? ' open' : '') + '" data-thread-key="' + esc(key) + '" data-acc="' + esc(accKey) + '">' +
+  return '<div class="pr-comment-thread acc-item' + (open ? ' open' : '') + (resolved ? ' resolved' : '') + '" data-thread-key="' + esc(key) + '" data-acc="' + esc(accKey) + '">' +
     '<div class="acc-head">' +
       '<span class="acc-chevron">&#8250;</span>' +
       '<span class="pr-comment-loc" data-path="' + esc(path) + '" data-line="' + t.line + '">' + esc(loc) + '</span>' +
       '<span class="pr-issue-comment-author">' + esc(root ? (root.author || 'unknown') : 'you') + '</span>' +
       countBadge +
+      resolvedBadge +
       '<span class="acc-preview">' + esc(preview) + '</span>' +
+      resolveBtn +
     '</div>' +
     '<div class="acc-body">' + itemsHtml + draftsHtml + replyRow + '</div>' +
   '</div>';
@@ -776,24 +827,38 @@ function renderCommentsPanel() {
   const countEl = $('#pr-comments-count');
   if (!listEl) return;
 
-  // Group existing review comments and local drafts by path, then by
-  // side:line -- a reply carries the same path/line/side as its thread
-  // root, so grouping by that key alone already gathers a whole thread.
-  const byPath = new Map();
-  const threadFor = (path, side, line) => {
-    if (!byPath.has(path)) byPath.set(path, new Map());
-    const m = byPath.get(path);
-    const key = threadKey(path, side, line);
-    if (!m.has(key)) m.set(key, { existing: [], drafts: [], side, line });
-    return m.get(key);
+  // Group existing review comments by forge threadId when available (so two
+  // separate conversations on the same line stay independently resolvable),
+  // falling back to path|side:line for forges without thread IDs.
+  const threads = [];
+  const byGroup = new Map();
+  const byLine = new Map();
+  const getThread = (groupKey, path, side, line) => {
+    let t = byGroup.get(groupKey);
+    if (!t) {
+      const lineKey = threadKey(path, side, line);
+      t = { path, lineKey, existing: [], drafts: [], side, line };
+      byGroup.set(groupKey, t);
+      threads.push(t);
+      if (!byLine.has(lineKey)) byLine.set(lineKey, []);
+      byLine.get(lineKey).push(t);
+    }
+    return t;
   };
   for (const c of reviewComments) {
     if (!c.path) continue;
-    threadFor(c.path, c.side || 'RIGHT', c.line).existing.push(c);
+    const side = c.side || 'RIGHT';
+    const lineKey = threadKey(c.path, side, c.line);
+    const groupKey = c.threadId ? ('id:' + c.threadId) : ('line:' + lineKey);
+    getThread(groupKey, c.path, side, c.line).existing.push(c);
   }
   for (const c of comments) {
     if (!c.path) continue;
-    threadFor(c.path, c.side || 'RIGHT', c.line).drafts.push(c);
+    const side = c.side || 'RIGHT';
+    const lineKey = threadKey(c.path, side, c.line);
+    const existingThreads = byLine.get(lineKey) || [];
+    const target = existingThreads.find(t => !t.existing.every(x => x.resolved)) || existingThreads[0] || getThread('line:' + lineKey, c.path, side, c.line);
+    target.drafts.push(c);
   }
 
   const totalReview = reviewComments.length + comments.length;
@@ -805,15 +870,17 @@ function renderCommentsPanel() {
 
   html += '<div class="pr-comments-section-title">Review comments' +
     (totalReview ? ' (' + totalReview + ')' : '') + '</div>';
-  if (byPath.size === 0) {
+  if (threads.length === 0) {
     html += '<div class="pr-comments-empty">No inline comments yet.</div>';
   } else {
-    const entries = [];
-    for (const [path, threads] of byPath) {
-      for (const [key, t] of threads) entries.push([path, key, t]);
-    }
-    entries.sort((a, b) => a[0].localeCompare(b[0]) || a[2].line - b[2].line);
-    html += entries.map(([path, key, t]) => threadHtml(path, t, key)).join('');
+    threads.sort((a, b) => {
+      const cmp = a.path.localeCompare(b.path) || (a.line - b.line);
+      if (cmp !== 0) return cmp;
+      const aRes = a.existing.length > 0 && a.existing.every(x => x.resolved) ? 1 : 0;
+      const bRes = b.existing.length > 0 && b.existing.every(x => x.resolved) ? 1 : 0;
+      return aRes - bRes;
+    });
+    html += threads.map(t => threadHtml(t.path, t, t.lineKey)).join('');
   }
 
   listEl.innerHTML = html;

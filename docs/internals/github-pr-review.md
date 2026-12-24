@@ -39,7 +39,7 @@ type GitProvider interface {
     FetchPR(ctx context.Context, target PRTarget, token string) (PRMeta, error)
     CheckPushAccess(ctx context.Context, target PRTarget, token string) bool
     SubmitReview(ctx context.Context, target PRTarget, token, headSHA string, comments []prComment, event, body string) error
-    FetchComments(...) / PostIssueComment(...) / ReplyToReviewComment(...)
+    FetchComments(...) / PostIssueComment(...) / ReplyToReviewComment(...) / ResolveReviewThread(...)
     MergeStatus(ctx context.Context, target PRTarget, token string) (PRMergeStatus, error)
     Merge(ctx context.Context, target PRTarget, token string, req PRMergeRequest) (PRMergeResult, error)
 }
@@ -57,7 +57,7 @@ Nothing outside a provider names a forge host. `newForgeGit` turns the provider 
 
 - **URLs**: any host with GitLab's `/-/merge_requests/<n>` path. The API root is `https://<host>/api/v4`, and the project is addressed by its URL-encoded full path.
 - **Tokens**: `gitlab.token` and `GITLAB_TOKEN` are scoped to `gitlabTokenHost()`, which is gitlab.com or `GITLAB_HOST`. Any other host only gets `glab config get token --host <host>`. Without this, an arbitrary merge request URL could collect a gitlab.com token. API calls send `Authorization: Bearer`, and git uses Basic auth with `oauth2:<token>`.
-- **Reviews**: `SubmitReview` posts each draft as a positioned discussion (`diff_refs` from the merge request), falling back to a note naming `path:line` when GitLab rejects the position. The body is posted as a note, `APPROVE` maps to `/approve` with the reviewed SHA, and `REQUEST_CHANGES` is a "Changes requested" note plus `/unapprove`. `FetchComments` turns positioned discussions into review threads, other discussions into flat top-level comments, and skips system notes. `ReplyToReviewComment` looks up the note's discussion and replies inside it.
+- **Reviews**: `SubmitReview` posts each draft as a positioned discussion (`diff_refs` from the merge request), falling back to a note naming `path:line` when GitLab rejects the position. The body is posted as a note, `APPROVE` maps to `/approve` with the reviewed SHA, and `REQUEST_CHANGES` is a "Changes requested" note plus `/unapprove`. `FetchComments` turns positioned discussions into review threads (carrying the discussion ID as `ThreadID` and its `Resolved` state when resolvable), other discussions into flat top-level comments, and skips system notes. `ReplyToReviewComment` looks up the note's discussion and replies inside it, and `ResolveReviewThread` toggles resolution via `PUT /discussions/{id}`.
 - **Merging**: `Merge` sends `squash`, the reviewed `sha`, and one message (title and body joined) as `squash_commit_message` or `merge_commit_message`. A 409 maps to `ErrPRHeadMoved`, and 405, 406, and 422 map to `ErrPRNotMergeable`. `MergeStatus.CanMerge` is the merge request's own `user.can_merge`.
 - **Push access**: Developer (30) or higher, on the project or through its group.
 

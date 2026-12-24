@@ -64,6 +64,8 @@ type PRComment struct {
 	Body      string `json:"body"`
 	CreatedAt string `json:"createdAt"`
 	URL       string `json:"url"`
+	ThreadID  string `json:"threadId,omitempty"`
+	Resolved  bool   `json:"resolved,omitempty"`
 }
 
 // Merge methods, named for what lands on the base branch rather than for any
@@ -115,8 +117,9 @@ type PRMergeResult struct {
 // Errors a provider's Merge wraps, so callers can tell a stale head or a PR
 // that can't merge from a transport failure without parsing forge text.
 var (
-	ErrPRHeadMoved    = errors.New("the PR head moved since it was loaded")
-	ErrPRNotMergeable = errors.New("the PR cannot be merged")
+	ErrPRHeadMoved        = errors.New("the PR head moved since it was loaded")
+	ErrPRNotMergeable     = errors.New("the PR cannot be merged")
+	ErrResolveUnsupported = errors.New("resolving review threads is not supported on this forge")
 )
 
 // gitAuth is how plain git authenticates to a forge over https: one extra
@@ -248,6 +251,11 @@ type GitProvider interface {
 	// ReplyToReviewComment posts an immediate, threaded reply to an existing
 	// inline review comment.
 	ReplyToReviewComment(ctx context.Context, target PRTarget, token string, commentID int64, body string) (PRComment, error)
+
+	// ResolveReviewThread marks an inline review thread resolved (or unresolved
+	// when resolved is false). Forges without thread resolution return
+	// ErrResolveUnsupported.
+	ResolveReviewThread(ctx context.Context, target PRTarget, token, threadID string, resolved bool) error
 
 	// MergeStatus reports whether the PR can merge right now and which merge
 	// methods the repository allows. A forge that computes mergeability
@@ -538,6 +546,10 @@ func (g *GitHubProvider) ReplyToReviewComment(ctx context.Context, target PRTarg
 	return replyToReviewComment(ctx, target.Owner, target.Repo, target.Number, token, commentID, body)
 }
 
+func (g *GitHubProvider) ResolveReviewThread(ctx context.Context, target PRTarget, token, threadID string, resolved bool) error {
+	return resolveGitHubReviewThread(ctx, token, threadID, resolved)
+}
+
 func (g *GitHubProvider) MergeStatus(ctx context.Context, target PRTarget, token string) (PRMergeStatus, error) {
 	return fetchMergeStatus(ctx, target.Owner, target.Repo, target.Number, token)
 }
@@ -784,7 +796,127 @@ func fetchComments(ctx context.Context, owner, repo string, num int, token strin
 			review = append(review, c.toPRComment())
 		}
 	}
+	if token != "" && len(review) > 0 {
+		if threads, err := fetchGitHubReviewThreads(ctx, owner, repo, num, token); err == nil {
+			for i := range review {
+				rootID := review[i].ID
+				if review[i].InReplyTo != 0 {
+					rootID = review[i].InReplyTo
+				}
+				if th, ok := threads[rootID]; ok {
+					review[i].ThreadID = th.ID
+					review[i].Resolved = th.Resolved
+				}
+			}
+		}
+	}
 	return issue, review, nil
+}
+
+type ghReviewThreadInfo struct {
+	ID       string
+	Resolved bool
+}
+
+func githubGraphQL(ctx context.Context, token, query string, variables map[string]any, out any) error {
+	resp, err := githubAPI(token).request(ctx, http.MethodPost, "/graphql", map[string]any{
+		"query":     query,
+		"variables": variables,
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("github graphql: %s: %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+	var env struct {
+		Data   json.RawMessage `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(b, &env); err != nil {
+		return err
+	}
+	if len(env.Errors) > 0 {
+		return fmt.Errorf("github graphql: %s", env.Errors[0].Message)
+	}
+	if out != nil && len(bytes.TrimSpace(env.Data)) > 0 {
+		return json.Unmarshal(env.Data, out)
+	}
+	return nil
+}
+
+// fetchGitHubReviewThreads queries GitHub's GraphQL API for review thread IDs
+// and resolution state, keyed by each thread's root REST comment databaseId.
+func fetchGitHubReviewThreads(ctx context.Context, owner, repo string, num int, token string) (map[int64]ghReviewThreadInfo, error) {
+	const query = `query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+		repository(owner: $owner, name: $repo) {
+			pullRequest(number: $number) {
+				reviewThreads(first: 100, after: $cursor) {
+					pageInfo { hasNextPage endCursor }
+					nodes {
+						id
+						isResolved
+						comments(first: 1) {
+							nodes { databaseId }
+						}
+					}
+				}
+			}
+		}
+	}`
+	out := make(map[int64]ghReviewThreadInfo)
+	var cursor any
+	for page := 0; page < 20; page++ {
+		var res struct {
+			Repository struct {
+				PullRequest struct {
+					ReviewThreads struct {
+						PageInfo struct {
+							HasNextPage bool   `json:"hasNextPage"`
+							EndCursor   string `json:"endCursor"`
+						} `json:"pageInfo"`
+						Nodes []struct {
+							ID         string `json:"id"`
+							IsResolved bool   `json:"isResolved"`
+							Comments   struct {
+								Nodes []struct {
+									DatabaseID int64 `json:"databaseId"`
+								} `json:"nodes"`
+							} `json:"comments"`
+						} `json:"nodes"`
+					} `json:"reviewThreads"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		}
+		vars := map[string]any{"owner": owner, "repo": repo, "number": num, "cursor": cursor}
+		if err := githubGraphQL(ctx, token, query, vars, &res); err != nil {
+			return nil, err
+		}
+		rt := res.Repository.PullRequest.ReviewThreads
+		for _, n := range rt.Nodes {
+			if n.ID == "" || len(n.Comments.Nodes) == 0 || n.Comments.Nodes[0].DatabaseID == 0 {
+				continue
+			}
+			out[n.Comments.Nodes[0].DatabaseID] = ghReviewThreadInfo{ID: n.ID, Resolved: n.IsResolved}
+		}
+		if !rt.PageInfo.HasNextPage || rt.PageInfo.EndCursor == "" {
+			break
+		}
+		cursor = rt.PageInfo.EndCursor
+	}
+	return out, nil
+}
+
+func resolveGitHubReviewThread(ctx context.Context, token, threadID string, resolved bool) error {
+	mut := `mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id isResolved } } }`
+	if !resolved {
+		mut = `mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { id isResolved } } }`
+	}
+	return githubGraphQL(ctx, token, mut, map[string]any{"id": threadID}, nil)
 }
 
 // postIssueComment posts a new top-level PR conversation comment. GitHub's
@@ -1310,10 +1442,12 @@ func (g *GitLabProvider) SubmitReview(ctx context.Context, t PRTarget, token, he
 }
 
 type glNote struct {
-	ID        int64  `json:"id"`
-	Body      string `json:"body"`
-	System    bool   `json:"system"`
-	CreatedAt string `json:"created_at"`
+	ID         int64  `json:"id"`
+	Body       string `json:"body"`
+	System     bool   `json:"system"`
+	Resolvable bool   `json:"resolvable"`
+	Resolved   bool   `json:"resolved"`
+	CreatedAt  string `json:"created_at"`
 	Author    struct {
 		Username  string `json:"username"`
 		AvatarURL string `json:"avatar_url"`
@@ -1395,10 +1529,15 @@ func (g *GitLabProvider) FetchComments(ctx context.Context, t PRTarget, token st
 			continue
 		}
 		root := notes[0].toPRComment("review", mrURL)
+		if d.ID != "" && notes[0].Resolvable {
+			root.ThreadID = d.ID
+			root.Resolved = notes[0].Resolved
+		}
 		review = append(review, root)
 		for _, n := range notes[1:] {
 			c := n.toPRComment("review", mrURL)
 			c.Path, c.Line, c.Side, c.InReplyTo = root.Path, root.Line, root.Side, root.ID
+			c.ThreadID, c.Resolved = root.ThreadID, root.Resolved
 			review = append(review, c)
 		}
 	}
@@ -1437,6 +1576,11 @@ func (g *GitLabProvider) ReplyToReviewComment(ctx context.Context, t PRTarget, t
 		}
 	}
 	return PRComment{}, fmt.Errorf("gitlab: comment %d not found on merge request !%d", commentID, t.Number)
+}
+
+func (g *GitLabProvider) ResolveReviewThread(ctx context.Context, t PRTarget, token, threadID string, resolved bool) error {
+	_, err := gitlabDo(ctx, http.MethodPut, t, gitlabMRPath(t)+"/discussions/"+url.PathEscape(threadID), token, map[string]bool{"resolved": resolved}, nil)
+	return err
 }
 
 // gitlabMergeState maps GitLab's detailed_merge_status (15.6+), or the older
@@ -1955,6 +2099,10 @@ func (g *GiteaProvider) ReplyToReviewComment(ctx context.Context, t PRTarget, to
 	return PRComment{}, fmt.Errorf("gitea: comment %d not found on pull request #%d", commentID, t.Number)
 }
 
+func (g *GiteaProvider) ResolveReviewThread(ctx context.Context, t PRTarget, token, threadID string, resolved bool) error {
+	return ErrResolveUnsupported
+}
+
 func giteaMergeState(pr giteaPR) (string, string) {
 	switch {
 	case pr.Merged:
@@ -2322,6 +2470,9 @@ type bbComment struct {
 	Parent *struct {
 		ID int64 `json:"id"`
 	} `json:"parent"`
+	Resolution *struct {
+		Type string `json:"type"`
+	} `json:"resolution"`
 	Links struct {
 		HTML struct {
 			Href string `json:"href"`
@@ -2441,6 +2592,8 @@ func (b *BitbucketProvider) FetchComments(ctx context.Context, t PRTarget, token
 		}
 		rc := r.toPRComment()
 		pc.Kind, pc.Path, pc.Line, pc.Side = "review", rc.Path, rc.Line, rc.Side
+		pc.ThreadID = strconv.FormatInt(r.ID, 10)
+		pc.Resolved = r.Resolution != nil
 		if r.ID != c.ID {
 			pc.InReplyTo = r.ID
 		}
@@ -2482,6 +2635,15 @@ func (b *BitbucketProvider) ReplyToReviewComment(ctx context.Context, t PRTarget
 		return pc, nil
 	}
 	return PRComment{}, fmt.Errorf("bitbucket: comment %d not found on pull request #%d", commentID, t.Number)
+}
+
+func (b *BitbucketProvider) ResolveReviewThread(ctx context.Context, t PRTarget, token, threadID string, resolved bool) error {
+	method := http.MethodPost
+	if !resolved {
+		method = http.MethodDelete
+	}
+	_, err := bitbucketAPI(token).do(ctx, method, bitbucketPRPath(t)+"/comments/"+url.PathEscape(threadID)+"/resolve", nil, nil)
+	return err
 }
 
 // bitbucketStrategies maps px0's merge methods onto Bitbucket's strategies,

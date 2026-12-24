@@ -766,6 +766,43 @@ func (s *Server) handlePRReviewCommentReply(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, c)
 }
 
+// handlePRReviewThreadResolve marks an inline review conversation resolved or
+// unresolved on the forge.
+func (s *Server) handlePRReviewThreadResolve(w http.ResponseWriter, r *http.Request) {
+	if !s.prOrFail(w) {
+		return
+	}
+	if !localPost(w, r) {
+		return
+	}
+	p := s.pr
+	token := p.getToken()
+	if token == "" {
+		fail(w, http.StatusForbidden, "no auth token configured; resolving comments requires a "+p.provider.Info().Label+" token")
+		return
+	}
+	var body struct {
+		ThreadID string `json:"threadId"`
+		Resolved bool   `json:"resolved"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil || strings.TrimSpace(body.ThreadID) == "" {
+		fail(w, http.StatusBadRequest, "threadId is required")
+		return
+	}
+	threadID := strings.TrimSpace(body.ThreadID)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := p.provider.ResolveReviewThread(ctx, p.target, token, threadID, body.Resolved); err != nil {
+		if errors.Is(err, ErrResolveUnsupported) {
+			fail(w, http.StatusNotImplemented, err.Error())
+			return
+		}
+		fail(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "threadId": threadID, "resolved": body.Resolved})
+}
+
 func (s *Server) handlePRComments(w http.ResponseWriter, r *http.Request) {
 	if !s.prOrFail(w) {
 		return
