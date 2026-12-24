@@ -63,6 +63,7 @@ type wbItem struct {
 	Title      string `json:"title,omitempty"`
 	Repo       string `json:"repo,omitempty"` // owner/repo, PRs only
 	Number     int    `json:"number,omitempty"`
+	Fast       bool   `json:"fast,omitempty"`
 	Pinned     bool   `json:"pinned,omitempty"`
 	LastOpened int64  `json:"lastOpened"` // unix milliseconds
 }
@@ -449,24 +450,28 @@ func (wb *workbench) run(c *wbChild, it wbItem, forget bool) {
 		"-no-open", "-no-update", "-no-color", "-base-path", wb.childBase(it.ID))
 	dir := wb.cwd
 	if it.Kind == "pr" {
-		// checkoutPR makes a worktree of the clone in its working directory,
-		// so start the child in the PR repository's local clone.
-		clone, err := wb.prClone(c, it)
-		if err != nil {
-			if c.ctx.Err() != nil {
-				wb.setState(c, "stopped", "")
+		if it.Fast {
+			args = append(args, "-fast", it.URL)
+		} else {
+			// checkoutPR makes a worktree of the clone in its working directory,
+			// so start the child in the PR repository's local clone.
+			clone, err := wb.prClone(c, it)
+			if err != nil {
+				if c.ctx.Err() != nil {
+					wb.setState(c, "stopped", "")
+					return
+				}
+				if errors.Is(err, errNoClone) {
+					wb.mu.Lock()
+					c.noClone = true
+					wb.mu.Unlock()
+				}
+				failed(err.Error())
 				return
 			}
-			if errors.Is(err, errNoClone) {
-				wb.mu.Lock()
-				c.noClone = true
-				wb.mu.Unlock()
-			}
-			failed(err.Error())
-			return
+			dir = clone
+			args = append(args, it.URL)
 		}
-		dir = clone
-		args = append(args, it.URL)
 	} else {
 		args = append(args, it.Path)
 	}
@@ -1000,9 +1005,10 @@ func (wb *workbench) handleOpen(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Target string `json:"target"`
 		ID     string `json:"id"`
-		// For a PR: the folder of a local clone of its repository, or
-		// "managed" to let px0 clone it. Asked for when none is found.
+		// For a PR: the folder of a local clone of its repository, "managed"
+		// to let px0 clone it, or "fast" for API-only instant mode.
 		Clone string `json:"clone"`
+		Fast  bool   `json:"fast"`
 	}
 	if err := readJSONBody(r, &body); err != nil {
 		fail(w, http.StatusBadRequest, "bad request")
@@ -1024,27 +1030,32 @@ func (wb *workbench) handleOpen(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if it.Kind == "pr" {
-		switch body.Clone {
-		case "":
-			if wb.findClone(r.Context(), it.Repo) == "" {
-				// Let the page ask where the clone is, before anything is recorded.
-				writeJSON(w, map[string]any{"needClone": true, "repo": it.Repo, "managed": tildePath(managedCloneDir(it.Repo))})
-				return
+		if body.Fast || body.Clone == "fast" {
+			it.Fast = true
+		} else {
+			it.Fast = false
+			switch body.Clone {
+			case "":
+				if wb.findClone(r.Context(), it.Repo) == "" {
+					// Let the page ask where the clone is, before anything is recorded.
+					writeJSON(w, map[string]any{"needClone": true, "repo": it.Repo, "managed": tildePath(managedCloneDir(it.Repo))})
+					return
+				}
+			case "managed":
+				wb.rememberClone(it.Repo, managedCloneDir(it.Repo))
+			default:
+				dir, err := expandPath(body.Clone, wb.cwd)
+				if err != nil {
+					fail(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				top := cloneOf(dir, it.Repo)
+				if top == "" {
+					fail(w, http.StatusBadRequest, fmt.Sprintf("%s is not a clone of %s: none of its remotes points there", tildePath(dir), it.Repo))
+					return
+				}
+				wb.rememberClone(it.Repo, top)
 			}
-		case "managed":
-			wb.rememberClone(it.Repo, managedCloneDir(it.Repo))
-		default:
-			dir, err := expandPath(body.Clone, wb.cwd)
-			if err != nil {
-				fail(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			top := cloneOf(dir, it.Repo)
-			if top == "" {
-				fail(w, http.StatusBadRequest, fmt.Sprintf("%s is not a clone of %s: none of its remotes points there", tildePath(dir), it.Repo))
-				return
-			}
-			wb.rememberClone(it.Repo, top)
 		}
 	}
 	_, known := wb.store.Get(it.ID)

@@ -3065,6 +3065,14 @@ body.hide-git-gutter .g-git, body.hide-git-gutter [class*="git-"] { display: non
 .pr-btn-batch-apply:hover:not(:disabled) {
   opacity: 0.9;
 }
+.pr-fast-badge {
+  flex: none; font: 600 10px var(--ui); text-transform: uppercase; letter-spacing: 0.03em;
+  color: var(--accent-fg); background: var(--bg4); border: 1px solid var(--accent);
+  border-radius: var(--r); padding: 1px 6px;
+}
+.pr-btn-checkout-local {
+  font-size: 11px; padding: 2px 8px;
+}
 
 /* PR bar action buttons carry the review's outcome, so their weight should
    say so at a glance instead of all reading as the same neutral control:

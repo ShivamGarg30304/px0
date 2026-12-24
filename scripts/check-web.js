@@ -42,8 +42,9 @@ for (const file of files) {
 try {
   execFileSync('bun', ['test', 'web/src/'], { cwd: rootDir, stdio: 'inherit' });
 } catch (err) {
-  // If bun test fails, propagate error
-  if (err.status !== 0) {
+  if (err.code === 'ENOENT') {
+    console.warn('[check-web] bun not installed; skipping bun test suite.');
+  } else if (err.status !== 0) {
     hasError = true;
   }
 }

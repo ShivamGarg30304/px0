@@ -67,7 +67,133 @@ func NewIndex(root string) *Index {
 }
 
 // Root returns the absolute path to the workspace root directory.
-func (ix *Index) Root() string { return ix.root }
+func (ix *Index) Root() string {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return ix.root
+}
+
+// SwitchRoot retargets the index to a new root directory (used when upgrading
+// an API-first -fast PR session to a full local worktree in place).
+func (ix *Index) SwitchRoot(newRoot string) {
+	ix.mu.Lock()
+	ix.root = newRoot
+	ix.files = nil
+	ix.children = map[string][]Node{}
+	ix.gitStatusMap = nil
+	ix.gitStagedMap = nil
+	ix.gitPartialMap = nil
+	ix.gitYourStatusMap = nil
+	ix.gitFiles = nil
+	ix.gitChanges = 0
+	ix.mu.Unlock()
+}
+
+// LoadVirtualPRFiles populates the index entirely in memory from forge API
+// PRFileDiff records so fast (API-first) PR mode serves the file tree, fuzzy
+// finder, and Changes sidebar with zero files checked out on disk.
+func (ix *Index) LoadVirtualPRFiles(diffs []PRFileDiff) {
+	start := time.Now()
+	children := map[string][]Node{"": {}}
+	files := make([]FileEntry, 0, len(diffs))
+	gs := make(map[string]string, len(diffs))
+	prFiles := make(map[string]string, len(diffs))
+	gitFiles := make([]string, 0, len(diffs))
+	dirtyDirs := map[string]bool{}
+
+	for _, d := range diffs {
+		p := strings.TrimPrefix(strings.ReplaceAll(d.Path, "\\", "/"), "/")
+		if p == "" {
+			continue
+		}
+		st := d.Status
+		if st == "" {
+			st = "M"
+		}
+		gs[p] = st
+		prFiles[p] = st
+		gitFiles = append(gitFiles, p)
+		files = append(files, fuzzy.NewItem(p))
+		for cur := p; ; {
+			i := strings.LastIndexByte(cur, '/')
+			if i < 0 {
+				break
+			}
+			cur = cur[:i]
+			dirtyDirs[cur] = true
+		}
+	}
+	sort.Strings(gitFiles)
+
+	ensureDir := func(dirPath string) {
+		if dirPath == "" {
+			return
+		}
+		parts := strings.Split(dirPath, "/")
+		for i := 0; i < len(parts); i++ {
+			parent := ""
+			if i > 0 {
+				parent = strings.Join(parts[:i], "/")
+			}
+			sub := strings.Join(parts[:i+1], "/")
+			name := parts[i]
+			found := false
+			for _, k := range children[parent] {
+				if k.Dir && k.Name == name {
+					found = true
+					break
+				}
+			}
+			if !found {
+				children[parent] = append(children[parent], Node{
+					Name:  name,
+					Path:  sub,
+					Dir:   true,
+					Dirty: dirtyDirs[sub],
+				})
+			}
+			if _, ok := children[sub]; !ok {
+				children[sub] = []Node{}
+			}
+		}
+	}
+
+	for _, f := range files {
+		dir := ""
+		if i := strings.LastIndexByte(f.Path, '/'); i >= 0 {
+			dir = f.Path[:i]
+		}
+		ensureDir(dir)
+		children[dir] = append(children[dir], Node{
+			Name:   f.Name,
+			Path:   f.Path,
+			Dir:    false,
+			Status: gs[f.Path],
+		})
+	}
+	for dir := range children {
+		sortNodes(children[dir])
+	}
+
+	ix.mu.Lock()
+	ix.files = files
+	ix.children = children
+	ix.gitStatusMap = gs
+	ix.gitStagedMap = map[string]bool{}
+	ix.gitPartialMap = map[string]bool{}
+	ix.gitYourStatusMap = map[string]string{}
+	ix.gitFiles = gitFiles
+	ix.gitChanges = len(gitFiles)
+	ix.prFiles = prFiles
+	ix.builtAt = time.Now()
+	ix.buildMS = time.Since(start).Milliseconds()
+	select {
+	case <-ix.readyCh:
+	default:
+		close(ix.readyCh)
+	}
+	ix.mu.Unlock()
+}
 
 // SetDiffBase sets the git ref or commit against which working tree diffs and statuses are computed.
 func (ix *Index) SetDiffBase(base string) {

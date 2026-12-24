@@ -117,6 +117,10 @@ function renderBar() {
   }
   const mb = $('#pr-merged-badge');
   if (mb) mb.hidden = !meta.merged;
+  const fb = $('#pr-fast-badge');
+  if (fb) fb.hidden = !meta.fastMode;
+  const co = $('#pr-checkout-local');
+  if (co) co.hidden = !meta.fastMode;
   $('#pr-title').textContent = meta.title;
   $('#pr-title').title = meta.title;
   $('#pr-refs').textContent = meta.base + ' ← ' + meta.head;
@@ -184,7 +188,27 @@ function wireBarButtons() {
   $('#pr-submit-request-changes')?.addEventListener('click', () => submitReview('REQUEST_CHANGES'));
   $('#pr-submit-approve')?.addEventListener('click', () => submitReview('APPROVE'));
   $('#pr-issue-compose-send')?.addEventListener('click', sendNewIssueComment);
+  $('#pr-checkout-local')?.addEventListener('click', checkoutLocalPR);
   $('#pr-readonly-note')?.addEventListener('click', nudgeForgeToken);
+}
+
+async function checkoutLocalPR() {
+  const btn = $('#pr-checkout-local');
+  if (!btn || btn.disabled) return;
+  const repoPath = prompt('Optional: path to your existing local clone of this repo (leave blank to reuse remembered/cached clone):', meta?.localRepo || '');
+  if (repoPath === null) return;
+  btn.disabled = true;
+  const prev = btn.textContent;
+  btn.textContent = 'Checking out…';
+  try {
+    await apiPostJson('/api/pr/checkout-local', { repoPath: repoPath.trim() });
+    showToast('✓', 'Checked out PR locally — reloading workspace…');
+    location.reload();
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = prev;
+    showToast('!', e.message || 'Could not check out PR locally');
+  }
 }
 
 async function sendNewIssueComment() {

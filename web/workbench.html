@@ -36,6 +36,9 @@
                  aria-label="Folder path or pull request URL" aria-autocomplete="list" aria-controls="wb-suggest">
           <ul id="wb-suggest" class="wb-suggest" role="listbox" hidden></ul>
         </div>
+        <label class="wb-check wb-fast-toggle" title="Open pull requests instantly via Forge API without cloning locally">
+          <input id="wb-fast" type="checkbox"> Fast (API)
+        </label>
         <button type="submit" class="wb-btn wb-primary">Open</button>
       </form>
       <p class="wb-keys"><kbd>/</kbd> focus · <kbd>Tab</kbd> complete folder · <kbd>↑</kbd><kbd>↓</kbd> choose · <kbd>Enter</kbd> open</p>
@@ -55,6 +58,7 @@
           <button type="submit" class="wb-btn wb-primary">Use this clone</button>
         </form>
         <p class="wb-clone-actions">
+          <button id="wb-clone-fast" type="button" class="wb-btn wb-primary" title="Review PR diffs and comments instantly via Forge API without cloning">Open Fast (API-only)</button>
           <button id="wb-clone-managed" type="button" class="wb-btn">Let px0 clone it</button>
           <span id="wb-clone-dest" class="wb-faint wb-clone-dest"></span>
           <button id="wb-clone-cancel" type="button" class="wb-btn">Cancel</button>

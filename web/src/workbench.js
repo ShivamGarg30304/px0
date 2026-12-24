@@ -269,10 +269,13 @@ async function refresh() {
 
 /* ---------- opening ---------- */
 
-async function open(target, clone) {
+async function open(target, clone, fast = false) {
   msg('');
   try {
-    const r = await req('api/wb/open', clone ? { target, clone } : { target });
+    const payload = { target };
+    if (clone) payload.clone = clone;
+    if (fast) payload.fast = true;
+    const r = await req('api/wb/open', payload);
     if (r.needClone) {
       askForClone(target, r.repo, r.managed);
       return;
@@ -341,13 +344,14 @@ $('#wb-open').addEventListener('submit', e => {
   const t = $('#wb-target').value.trim();
   if (!t) return;
   cancelClone();
-  open(t);
+  open(t, undefined, !!$('#wb-fast')?.checked);
 });
 $('#wb-clone-form').addEventListener('submit', e => {
   e.preventDefault();
   const p = $('#wb-clone-path').value.trim();
   if (p && pendingPR) open(pendingPR, p);
 });
+$('#wb-clone-fast')?.addEventListener('click', () => pendingPR && open(pendingPR, 'fast', true));
 $('#wb-clone-managed').addEventListener('click', () => pendingPR && open(pendingPR, 'managed'));
 $('#wb-clone-cancel').addEventListener('click', cancelClone);
 $('#wb-cwd').addEventListener('click', () => open(state.cwd));

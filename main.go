@@ -56,6 +56,9 @@ func main() {
 		_            = flag.Bool("y", false, "answer yes to prompts (deprecated; PRs are always opened without prompt)")
 		_            = flag.Bool("yes", false, "answer yes to prompts (alias for -y)")
 		basePathFlag = flag.String("base-path", "", "base URL path prefix to serve endpoints and assets from (e.g. /rev-123/)")
+		repoFlag     = flag.String("repo", "", "local clone directory to reuse for PR worktrees (remembered per owner/repo)")
+		fastFlag     = flag.Bool("fast", false, "open pull request in instant API-first mode without cloning locally")
+		sparseFlag   = flag.Bool("sparse", false, "use git sparse-checkout for PR worktrees (checks out only PR-touched files)")
 		wbChild      = flag.Bool("workbench-child", false, "internal: run as a workspace of the px0 workbench")
 	)
 	flag.Usage = func() {
@@ -97,7 +100,7 @@ func main() {
 		for _, f := range []struct {
 			on   bool
 			flag string
-		}{{*noLSP, "-no-lsp"}, {*noGit, "-no-git"}, {*noAgent, "-no-agent"}, {*noTelemetry, "-no-telemetry"}} {
+		}{{*noLSP, "-no-lsp"}, {*noGit, "-no-git"}, {*noAgent, "-no-agent"}, {*noTelemetry, "-no-telemetry"}, {*sparseFlag, "-sparse"}} {
 			if f.on {
 				childArgs = append(childArgs, f.flag)
 			}
@@ -127,8 +130,8 @@ func main() {
 			target = arg0
 		}
 	}
-	if isPR && gitDisabled {
-		fatal(fmt.Errorf("px0: git is required for PR review; remove -no-git"))
+	if isPR && gitDisabled && !*fastFlag {
+		fatal(fmt.Errorf("px0: git is required for PR review; remove -no-git or pass -fast"))
 	}
 
 	var pr *prSession
@@ -136,32 +139,69 @@ func main() {
 	var initialLine int
 	var targetDur time.Duration
 	if isPR {
-		sp := ui.NewSpinner(fmt.Sprintf("Preparing PR #%d (%s/%s)...", prTarget.Number, prTarget.Owner, prTarget.Repo), os.Stdout)
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		// Outside a clone of the PR's repository, use one the workbench knows,
-		// so the checkout is a worktree rather than a fresh clone.
-		cloneDir := "."
-		if top, _ := findPRRemote(".", prTarget.Owner, prTarget.Repo); top == "" {
-			st := &wbStore{path: workbenchStorePath()}
-			if known := knownClone(st.Load(), prTarget.Owner+"/"+prTarget.Repo); known != "" {
-				cloneDir = known
+		if *fastFlag {
+			sp := ui.NewSpinner(fmt.Sprintf("Opening PR #%d (%s/%s) in fast mode...", prTarget.Number, prTarget.Owner, prTarget.Repo), os.Stdout)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			p, err := openFastPR(ctx, prProvider, prTarget, func(msg string) {
+				sp.Update(msg)
+			})
+			cancel()
+			if err != nil {
+				sp.Fail(fmt.Sprintf("Failed to open PR #%d: %v", prTarget.Number, err))
+				fatal(fmt.Errorf("px0: %w", err))
 			}
-		}
-		p, err := checkoutPR(ctx, prProvider, prTarget, cloneDir, func(msg string) {
-			sp.Update(msg)
-		})
-		cancel()
-		if err != nil {
-			sp.Fail(fmt.Sprintf("Failed to prepare PR #%d: %v", prTarget.Number, err))
-			fatal(fmt.Errorf("px0: %w", err))
-		}
-		if p.meta.Merged {
-			sp.Success(fmt.Sprintf("PR #%d checked out [merged] (%s)", prTarget.Number, p.meta.Title))
+			sp.Success(fmt.Sprintf("PR #%d opened [fast API mode] (%s)", prTarget.Number, p.meta.Title))
+			pr = p
+			root = p.Root()
 		} else {
-			sp.Success(fmt.Sprintf("PR #%d checked out (%s)", prTarget.Number, p.meta.Title))
+			sp := ui.NewSpinner(fmt.Sprintf("Preparing PR #%d (%s/%s)...", prTarget.Number, prTarget.Owner, prTarget.Repo), os.Stdout)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			// Precedence: explicit -repo flag -> cwd if matching clone -> remembered clone in workbench.json.
+			cloneDir := "."
+			repoSlug := prTarget.Owner + "/" + prTarget.Repo
+			if strings.TrimSpace(*repoFlag) != "" {
+				cwd, _ := os.Getwd()
+				expanded, err := expandPath(*repoFlag, cwd)
+				if err != nil {
+					cancel()
+					sp.Fail(fmt.Sprintf("Invalid -repo path: %v", err))
+					fatal(fmt.Errorf("px0: -repo: %w", err))
+				}
+				if top := cloneOf(expanded, repoSlug); top != "" {
+					cloneDir = top
+					rememberLocalClone(repoSlug, top)
+				} else if info := gitProbe(expanded); info.ok && info.toplevel != "" {
+					cloneDir = info.toplevel
+					ui.Status("warn", fmt.Sprintf("-repo %s has no remote matching %s; using it anyway", expanded, repoSlug), "", 0, os.Stderr)
+				} else {
+					cancel()
+					sp.Fail(fmt.Sprintf("-repo %s is not a git repository", expanded))
+					fatal(fmt.Errorf("px0: -repo %s is not a git repository", expanded))
+				}
+			} else if top, _ := findPRRemote(".", prTarget.Owner, prTarget.Repo); top == "" {
+				st := &wbStore{path: workbenchStorePath()}
+				if known := knownClone(st.Load(), repoSlug); known != "" {
+					cloneDir = known
+				}
+			}
+			cfg := settings.Read()
+			useSparse := *sparseFlag || (cfg.PRSparseCheckout != nil && *cfg.PRSparseCheckout)
+			p, err := checkoutPRWithOpts(ctx, prProvider, prTarget, cloneDir, checkoutOpts{Sparse: useSparse}, func(msg string) {
+				sp.Update(msg)
+			})
+			cancel()
+			if err != nil {
+				sp.Fail(fmt.Sprintf("Failed to prepare PR #%d: %v", prTarget.Number, err))
+				fatal(fmt.Errorf("px0: %w", err))
+			}
+			if p.meta.Merged {
+				sp.Success(fmt.Sprintf("PR #%d checked out [merged] (%s)", prTarget.Number, p.meta.Title))
+			} else {
+				sp.Success(fmt.Sprintf("PR #%d checked out (%s)", prTarget.Number, p.meta.Title))
+			}
+			pr = p
+			root = p.Root()
 		}
-		pr = p
-		root = p.Root()
 	} else {
 		tStart := time.Now()
 		r, f, l, err := resolveTarget(target)
@@ -263,9 +303,11 @@ func main() {
 
 	// Index workspace asynchronously so the server and UI respond in <1ms.
 	go func() {
-		ix.Build()
-		if pxSrv.gitWatcher != nil {
-			pxSrv.gitWatcher.Trigger()
+		if pr == nil || !pr.IsFast() {
+			ix.Build()
+			if pxSrv.gitWatcher != nil {
+				pxSrv.gitWatcher.Trigger()
+			}
 		}
 		n, _, ms := ix.Stats()
 		ui.Status("ok", fmt.Sprintf("indexed %d files", n), fmt.Sprintf("%dms", ms), 0, os.Stdout)

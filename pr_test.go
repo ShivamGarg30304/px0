@@ -276,7 +276,7 @@ func TestPRSessionPullFastForwardAndDiverge(t *testing.T) {
 	if info == "" {
 		t.Error("expected a non-empty info message")
 	}
-	if got, err := os.ReadFile(filepath.Join(worktree, "feature.txt")); err != nil || string(got) != "two\n" {
+	if got, err := os.ReadFile(filepath.Join(worktree, "feature.txt")); err != nil || strings.ReplaceAll(string(got), "\r\n", "\n") != "two\n" {
 		t.Fatalf("expected worktree to fast-forward to %q, got %q, err=%v", "two\n", got, err)
 	}
 	if p.meta.HeadSHA == "" {
@@ -595,7 +595,7 @@ func TestPRSessionPullFollowsForcePush(t *testing.T) {
 	if _, err := p.Pull(); err != nil {
 		t.Fatalf("Pull should follow a force-push when nothing local is at stake: %v", err)
 	}
-	if got, _ := os.ReadFile(filepath.Join(wt, "f.txt")); string(got) != "rewritten\n" {
+	if got, _ := os.ReadFile(filepath.Join(wt, "f.txt")); strings.ReplaceAll(string(got), "\r\n", "\n") != "rewritten\n" {
 		t.Fatalf("worktree still has stale content: %q", got)
 	}
 	if p.meta.HeadSHA == head {
@@ -1846,5 +1846,226 @@ func TestHandlePRReviewThreadResolve(t *testing.T) {
 	s.pr.provider = &GiteaProvider{}
 	if w := postJSON(t, s, "/api/pr/comments/resolve", `{"threadId":"70","resolved":true}`); w.Code != http.StatusNotImplemented {
 		t.Fatalf("gitea resolve: status = %d, want 501 (%s)", w.Code, w.Body)
+	}
+}
+
+func TestFetchPRFilesAndContentAllForges(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. GitHub
+	t.Run("github", func(t *testing.T) {
+		orig := githubHTTPClient.Transport
+		defer func() { githubHTTPClient.Transport = orig }()
+		githubHTTPClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			var body string
+			switch {
+			case req.URL.Path == "/repos/o/r/pulls/7/files":
+				body = `[{"filename":"pkg/a.go","status":"modified","additions":2,"deletions":1,"patch":"@@ -1,2 +1,3 @@\n package pkg\n-var x = 1\n+var x = 2\n+var y = 3"}]`
+			case req.URL.Path == "/repos/o/r/contents/pkg/a.go":
+				body = "package pkg\nvar x = 2\nvar y = 3\n"
+			default:
+				return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("404")), Header: make(http.Header)}, nil
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+		})
+		g := &GitHubProvider{}
+		tg := PRTarget{Provider: "github", Host: "github.com", Owner: "o", Repo: "r", Number: 7}
+		files, err := g.FetchPRFiles(ctx, tg, "tok")
+		if err != nil || len(files) != 1 || files[0].Path != "pkg/a.go" || files[0].Status != "M" || !strings.Contains(files[0].Patch, "+var y = 3") {
+			t.Fatalf("github files = %+v, err=%v", files, err)
+		}
+		raw, err := g.FetchFileContent(ctx, tg, "tok", "headsha", "pkg/a.go")
+		if err != nil || !strings.Contains(string(raw), "var y = 3") {
+			t.Fatalf("github raw = %q, err=%v", raw, err)
+		}
+	})
+
+	// 2. GitLab
+	t.Run("gitlab", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/merge_requests/4/diffs"):
+				io.WriteString(w, `[{"old_path":"a.go","new_path":"a.go","new_file":true,"diff":"@@ -0,0 +1,2 @@\n+package main\n+func hi() {}"}]`)
+			case strings.Contains(r.URL.Path, "/repository/files/") && strings.HasSuffix(r.URL.Path, "/raw"):
+				io.WriteString(w, "package main\nfunc hi() {}\n")
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer srv.Close()
+		orig := gitlabAPIBase
+		gitlabAPIBase = func(string) string { return srv.URL + "/api/v4" }
+		defer func() { gitlabAPIBase = orig }()
+		g := &GitLabProvider{}
+		tg := PRTarget{Provider: "gitlab", Host: "gitlab.test", Owner: "grp", Repo: "app", Number: 4}
+		files, err := g.FetchPRFiles(ctx, tg, "tok")
+		if err != nil || len(files) != 1 || files[0].Status != "A" || files[0].Additions != 2 {
+			t.Fatalf("gitlab files = %+v, err=%v", files, err)
+		}
+		raw, err := g.FetchFileContent(ctx, tg, "tok", "sha1", "a.go")
+		if err != nil || !strings.Contains(string(raw), "func hi") {
+			t.Fatalf("gitlab raw = %q, err=%v", raw, err)
+		}
+	})
+
+	// 3. Gitea (including .diff fallback when /files omits patch)
+	t.Run("gitea", func(t *testing.T) {
+		_, tg := fakeGitea(t, map[string]func(http.ResponseWriter, *http.Request){
+			"GET /api/v1/repos/o/r/pulls/3/files": reply(200, `[{"filename":"b.go","status":"modified","additions":1,"deletions":0,"patch":""}]`),
+			"GET /api/v1/repos/o/r/pulls/3.diff":  reply(200, "diff --git a/b.go b/b.go\n--- a/b.go\n+++ b/b.go\n@@ -1 +1,2 @@\n package b\n+var z = 1\n"),
+			"GET /api/v1/repos/o/r/raw/b.go":      reply(200, "package b\nvar z = 1\n"),
+		})
+		g := &GiteaProvider{}
+		files, err := g.FetchPRFiles(ctx, tg, "tok")
+		if err != nil || len(files) != 1 || !strings.Contains(files[0].Patch, "+var z = 1") {
+			t.Fatalf("gitea files = %+v, err=%v", files, err)
+		}
+		raw, err := g.FetchFileContent(ctx, tg, "tok", "h1", "b.go")
+		if err != nil || !strings.Contains(string(raw), "var z = 1") {
+			t.Fatalf("gitea raw = %q, err=%v", raw, err)
+		}
+	})
+
+	// 4. Bitbucket Cloud
+	t.Run("bitbucket", func(t *testing.T) {
+		_, tg := fakeBitbucket(t, bbRoutes(map[string]func(http.ResponseWriter, *http.Request){
+			"GET /2.0/repositories/ws/r/pullrequests/9/diff": reply(200, "diff --git a/c.go b/c.go\nnew file mode 100644\n--- /dev/null\n+++ b/c.go\n@@ -0,0 +1 @@\n+package c\n"),
+			"GET /2.0/repositories/ws/r/src/h1/c.go":         reply(200, "package c\n"),
+		}))
+		b := &BitbucketProvider{}
+		files, err := b.FetchPRFiles(ctx, tg, "tok")
+		if err != nil || len(files) != 1 || files[0].Path != "c.go" || files[0].Status != "A" || files[0].Additions != 1 {
+			t.Fatalf("bitbucket files = %+v, err=%v", files, err)
+		}
+		raw, err := b.FetchFileContent(ctx, tg, "tok", "h1", "c.go")
+		if err != nil || string(raw) != "package c\n" {
+			t.Fatalf("bitbucket raw = %q, err=%v", raw, err)
+		}
+	})
+}
+
+func TestFastPRModeHandlers(t *testing.T) {
+	orig := githubHTTPClient.Transport
+	defer func() { githubHTTPClient.Transport = orig }()
+	githubHTTPClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch {
+		case req.URL.Path == "/repos/o/r/pulls/7":
+			body = `{"number":7,"title":"Fast PR","state":"open","user":{"login":"ana"},"base":{"ref":"main"},"head":{"ref":"feat","sha":"headsha"}}`
+		case req.URL.Path == "/repos/o/r":
+			body = `{"permissions":{"push":true}}`
+		case req.URL.Path == "/repos/o/r/pulls/7/files":
+			body = `[
+				{"filename":"pkg/main.go","status":"modified","additions":2,"deletions":1,"patch":"@@ -1,2 +1,3 @@\n package main\n-var old = 1\n+var cur = 2\n+var added = 3"},
+				{"filename":"README.md","status":"added","additions":1,"deletions":0,"patch":"@@ -0,0 +1 @@\n+# Hello"}
+			]`
+		case req.URL.Path == "/repos/o/r/contents/pkg/main.go":
+			body = "package main\nvar cur = 2\nvar added = 3\n"
+		case req.URL.Path == "/repos/o/r/contents/README.md":
+			body = "# Hello\n"
+		default:
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("404")), Header: make(http.Header)}, nil
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("GITHUB_TOKEN", "tok")
+	tg := PRTarget{Provider: "github", Host: "github.com", Owner: "o", Repo: "r", Number: 7, URL: "https://github.com/o/r/pull/7"}
+	pr, err := openFastPR(context.Background(), &GitHubProvider{}, tg, nil)
+	if err != nil {
+		t.Fatalf("openFastPR: %v", err)
+	}
+	defer pr.Close()
+
+	ix := NewIndex(pr.Root())
+	s := NewServer(ix, nil)
+	s.SetPR(pr)
+
+	// /api/meta reports fastMode and git=true with virtual PR files.
+	if code, m := get(t, s, "/api/meta"); code != 200 || m["git"] != true || m["gitChanges"] != float64(2) {
+		t.Fatalf("/api/meta = %d %v", code, m)
+	} else if prMeta, _ := m["pr"].(map[string]any); prMeta["fastMode"] != true {
+		t.Fatalf("pr meta missing fastMode: %v", prMeta)
+	}
+
+	// /api/diff serves the API patch with highlighted hunks.
+	if code, m := get(t, s, "/api/diff?path=pkg/main.go"); code != 200 || m["available"] != true || !strings.Contains(m["diff"].(string), "+var added = 3") {
+		t.Fatalf("/api/diff = %d %v", code, m)
+	}
+
+	// /api/file fetches content from the forge API and highlights it.
+	if code, m := get(t, s, "/api/file?path=pkg/main.go"); code != 200 || m["diffAvailable"] != true || m["lang"] != "Go" {
+		t.Fatalf("/api/file = %d %v", code, m)
+	}
+
+	// /api/gutter extracts modified/added lines from the API patch.
+	if code, m := get(t, s, "/api/gutter?path=pkg/main.go"); code != 200 || m["available"] != true {
+		t.Fatalf("/api/gutter = %d %v", code, m)
+	}
+
+	// /api/markdown renders markdown directly from API content.
+	if code, m := get(t, s, "/api/markdown?path=README.md"); code != 200 || !strings.Contains(m["html"].(string), "Hello") {
+		t.Fatalf("/api/markdown = %d %v", code, m)
+	}
+}
+
+func TestGitAuthCmdLFSSkip(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	hasSkip := func(env []string) bool {
+		for _, e := range env {
+			if e == "GIT_LFS_SKIP_SMUDGE=1" {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasSkip(gitAuthCmd(gitAuth{}, "status").Env) {
+		t.Fatal("expected GIT_LFS_SKIP_SMUDGE=1 by default")
+	}
+	if err := settings.UpdateMap(map[string]any{"git.lfsSmudge": true}); err != nil {
+		t.Fatal(err)
+	}
+	if hasSkip(gitAuthCmd(gitAuth{}, "status").Env) {
+		t.Fatal("GIT_LFS_SKIP_SMUDGE=1 should be omitted when git.lfsSmudge is true")
+	}
+}
+
+func TestSparseCheckoutMaterializesOnlyTargetPaths(t *testing.T) {
+	if !gitInstalled() {
+		t.Skip("git not installed")
+	}
+	repo := t.TempDir()
+	t.Cleanup(func() {
+		filepath.Walk(repo, func(p string, info os.FileInfo, err error) error {
+			if err == nil {
+				_ = os.Chmod(p, 0o700)
+			}
+			return nil
+		})
+	})
+	gitTestRun(t, repo, "init", "-q", "-b", "main")
+	for _, cfg := range [][2]string{{"user.email", "t@example.com"}, {"user.name", "T"}, {"commit.gpgsign", "false"}} {
+		gitTestRun(t, repo, "config", cfg[0], cfg[1])
+	}
+	os.MkdirAll(filepath.Join(repo, "code"), 0o755)
+	os.MkdirAll(filepath.Join(repo, "assets"), 0o755)
+	os.WriteFile(filepath.Join(repo, "code", "app.go"), []byte("package main\n"), 0o644)
+	os.WriteFile(filepath.Join(repo, "assets", "big.bin"), []byte("binary"), 0o644)
+	gitTestRun(t, repo, "add", ".")
+	gitTestRun(t, repo, "commit", "-qm", "init")
+
+	wt := t.TempDir()
+	gitTestRun(t, repo, "worktree", "add", "--no-checkout", "--detach", wt, "HEAD")
+	defer exec.Command("git", "-C", repo, "worktree", "remove", "--force", wt).Run()
+
+	if err := applySparseCheckout(gitAuth{}, wt, []string{"code/app.go"}); err != nil {
+		t.Fatalf("applySparseCheckout: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wt, "code", "app.go")); err != nil {
+		t.Fatalf("expected sparse target code/app.go to exist: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wt, "assets", "big.bin")); !os.IsNotExist(err) {
+		t.Fatalf("expected assets/big.bin to remain unmaterialized, stat err=%v", err)
 	}
 }
