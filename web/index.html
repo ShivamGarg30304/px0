@@ -83,6 +83,17 @@
           <span>Done</span>
         </button>
       </div>
+      <!-- Compare commits button (git repos) -->
+      <button id="btn-top-compare" class="top-bar-btn" hidden title="Compare any two commits or branches">
+        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
+        <span>Compare</span>
+      </button>
+      <!-- AI Review quick button (PR mode) -->
+      <button id="btn-top-aireview" class="top-bar-btn btn-top-aireview" hidden title="Open AI PR Review &amp; Comment Suggestions">
+        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>
+        <span>AI Review</span>
+        <span id="top-aireview-badge" class="thr-tab-count" hidden></span>
+      </button>
       <!-- Threads button -->
       <button id="btn-top-threads" class="top-bar-btn btn-top-threads" title="Agent Threads ({Alt+T})">
         <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
@@ -103,6 +114,13 @@
     <div id="scope-bar" class="scope-bar" role="group" aria-label="Changes to show" hidden>
       <button type="button" data-scope="all" class="active" aria-pressed="true" title="Every file this PR changes, plus your edits">PR changes <span id="scope-all-n" class="scope-n">0</span></button>
       <button type="button" data-scope="yours" aria-pressed="false" title="Only files you have edited or committed since checkout">Yours <span id="scope-yours-n" class="scope-n">0</span></button>
+    </div>
+    <!-- PR file category filter pills (web/src/prfilters.js) -->
+    <div id="pr-file-filters" class="pr-file-filters" role="group" aria-label="Filter PR files by category" hidden>
+      <button type="button" data-cat="all" class="active" aria-pressed="true" title="Show all PR files">All <span class="prf-n">0</span></button>
+      <button type="button" data-cat="code" aria-pressed="false" title="Show source code files (hides assets and tests)">Code <span class="prf-n">0</span></button>
+      <button type="button" data-cat="tests" aria-pressed="false" title="Show test files">Tests <span class="prf-n">0</span></button>
+      <button type="button" data-cat="assets" aria-pressed="false" title="Show binary, media, Unity/Unreal, and lockfile assets">Assets <span class="prf-n">0</span></button>
     </div>
     <div class="panel-body" id="tree"></div>
     <!-- Unpushed commits: the local commits ahead of the tracking branch,
@@ -127,6 +145,7 @@
         <span id="git-branch" class="git-branch"></span>
         <span id="git-counts" class="git-counts"></span>
         <span class="grow"></span>
+        <button id="git-compare-open" class="mini git-compare-btn" type="button" title="Compare any two commits or refs">Compare</button>
         <button id="git-panel-collapse" class="pr-comments-collapse" title="Collapse">&#9662;</button>
       </div>
       <div id="git-panel-body" class="git-panel-body">
@@ -367,11 +386,19 @@
               <h2>Understand how the code works</h2>
               <p>Ask a question and trace the end-to-end execution flow, with pseudocode for each step.</p>
               <div class="cu-ask-form" id="cu-ask-form">
+                <div id="cu-anchor-pill" class="cu-anchor-pill" hidden>
+                  <span id="cu-anchor-text"></span>
+                  <button type="button" id="cu-anchor-clear" class="mini" title="Clear code anchor">&times;</button>
+                </div>
                 <textarea id="cu-ask-input" class="cu-ask-input" rows="2" placeholder="e.g. How does a file change propagate from git status to the sidebar tree?" autocomplete="off"></textarea>
                 <div class="cu-ask-foot">
                   <div class="cu-ask-agent">
                     <select class="agent-harness-select" id="cu-ask-harness" title="Coding harness"></select>
                     <select class="agent-model-select" id="cu-ask-model" title="Model"></select>
+                    <label id="cu-prdiff-wrap" class="cu-prdiff-wrap" title="Include PR / git diff context so changed steps are highlighted in the flow" hidden>
+                      <input type="checkbox" id="cu-prdiff" checked>
+                      <span>PR Diff</span>
+                    </label>
                   </div>
                   <div class="cu-ask-submit">
                     <span class="cu-ask-hint"><kbd>Enter</kbd> to trace</span>
@@ -392,6 +419,10 @@
               <button type="button" id="cu-zoom-out" class="cu-tb-btn" title="Zoom out" aria-label="Zoom out">−</button>
               <button type="button" id="cu-zoom-fit" class="cu-tb-btn" title="Fit flow to view">Fit</button>
               <button type="button" id="cu-zoom-in" class="cu-tb-btn" title="Zoom in" aria-label="Zoom in">+</button>
+              <span class="cu-tb-sep"></span>
+              <button type="button" id="cu-export-md" class="cu-tb-btn" title="Copy flow summary & pseudocode as Markdown">Copy MD</button>
+              <button type="button" id="cu-export-mermaid" class="cu-tb-btn" title="Copy flow diagram as Mermaid">Mermaid</button>
+              <button type="button" id="cu-export-svg" class="cu-tb-btn" title="Download flow diagram as SVG">SVG</button>
             </div>
           </div>
 
@@ -434,6 +465,22 @@
         <span id="pr-diff-warning" class="pr-diff-warning" hidden>&#9888; diff base unresolved</span>
         <button id="pr-readonly-note" class="pr-readonly-note" type="button" hidden >No token &mdash; click to connect</button>
         <span id="pr-draft-count" class="pr-draft-count"></span>
+      </div>
+      <div class="pr-bar-row pr-tools-row">
+        <div class="pr-tool-group">
+          <span id="pr-viewed-progress" class="pr-viewed-progress" title="Viewed files in active filter" hidden></span>
+          <button id="pr-next-unviewed" class="footer-btn pr-btn-subtle" type="button" hidden title="Jump to next unviewed file ({Alt+N})">Next unviewed</button>
+        </div>
+        <div class="pr-tool-group">
+          <button id="pr-mark-reviewed" class="footer-btn pr-btn-subtle" type="button" hidden title="Save current PR head SHA as your last-reviewed checkpoint">Mark reviewed</button>
+          <button id="pr-inc-toggle" class="footer-btn pr-btn-subtle" type="button" hidden title="Toggle between full PR diff and changes since last review">Since last review</button>
+          <button id="pr-compare-open" class="footer-btn pr-btn-subtle" type="button" title="Compare any two commits or branches">Compare</button>
+        </div>
+        <span class="grow"></span>
+        <div class="pr-tool-group">
+          <button id="pr-review-ai" class="footer-btn pr-btn-ai-review" type="button" title="Run AI review across PR code changes and generate insertable draft comments">&#10022; Review with AI</button>
+          <button id="pr-verify-btn" class="footer-btn pr-verify-btn" type="button" hidden title="Configure or run test/build verification command">Verify</button>
+        </div>
       </div>
       <div class="pr-bar-row pr-review-row">
         <textarea id="pr-review-body" class="pr-review-body" rows="1" spellcheck="false" autocomplete="off" placeholder="Review summary / verdict comment (optional)..."></textarea>
@@ -527,6 +574,7 @@
         <button class="footer-btn" data-sel="copy-ref" title="Copy file and line reference ({Alt+C})"><span class="footer-btn-label">Copy Ref</span><kbd class="footer-kbd" data-keys="Alt+C"></kbd></button>
         <button class="footer-btn" data-sel="copy-agent" title="Copy snippet with file path and line numbers ({Alt+A})"><span class="footer-btn-label">Copy with Context</span><kbd class="footer-kbd" data-keys="Alt+A"></kbd></button>
         <button class="footer-btn" data-sel="understand" title="Understand this selection as pseudocode ({Alt+P})"><span class="footer-btn-label">Pseudocode</span><kbd class="footer-kbd" data-keys="Alt+P"></kbd></button>
+        <button class="footer-btn" data-sel="ask-ai" title="Quick-ask AI or suggest PR comments on this selection ({Alt+Q})"><span class="footer-btn-label">Ask AI</span><kbd class="footer-kbd" data-keys="Alt+Q"></kbd></button>
         <button class="footer-btn" data-sel="thread" title="Start a thread on this selection ({Alt+T})"><span class="footer-btn-label">Thread</span><kbd class="footer-kbd" data-keys="Alt+T"></kbd></button>
         <button class="footer-btn" data-sel="agent-edit" title="Edit this selection inline ({Alt+E})"><span class="footer-btn-label">Edit Inline</span><kbd class="footer-kbd" data-keys="Alt+E"></kbd></button>
       </div>
@@ -567,10 +615,11 @@
   <aside id="right-side">
     <header class="inspector-head">
       <div class="inspector-tabs">
-        <button class="inspector-tab active" data-itab="refs" title="View references across workspace">References</button>
+        <button class="inspector-tab active" data-itab="refs" title="View references across workspace">Refs</button>
         <button class="inspector-tab" data-itab="symbols" title="View file symbols outline">Symbols</button>
         <button class="inspector-tab" data-itab="calls" title="Trace callers and callees ({Alt+Shift+H})">Calls</button>
         <button class="inspector-tab" data-itab="search" title="Search text across workspace ({Mod+Shift+F})">Search</button>
+        <button class="inspector-tab" data-itab="aireview" id="tab-aireview" title="AI PR Review &amp; Comment Suggestions">AI Review</button>
         <button class="inspector-tab" data-itab="tips" id="tab-tips" title="Tips & Tricks">Tips</button>
       </div>
       <div class="inspector-head-actions">
@@ -643,6 +692,28 @@
         </label>
       </div>
       <div class="panel-body" id="tips-list"></div>
+    </section>
+
+    <!-- Right Pane 6: AI PR Review & Comment Suggestions (web/src/ai-review.js) -->
+    <section class="inspector-pane" id="pane-right-aireview">
+      <div class="inspector-bar air-head-bar">
+        <span class="inspector-sym-title">AI Review</span>
+        <span class="inspector-badge" id="right-aireview-badge">0</span>
+        <span class="grow"></span>
+        <button id="air-cancel" class="footer-btn air-cancel-btn" type="button" hidden title="Cancel active AI review">Stop</button>
+        <button id="air-insert-all" class="footer-btn air-insert-all-btn" type="button" hidden title="Insert all remaining suggestions as editable PR draft comments">Insert all</button>
+      </div>
+      <div class="air-picker-row">
+        <select id="air-harness" class="agent-harness-select" title="Coding harness"></select>
+        <select id="air-model" class="agent-model-select" title="Model"></select>
+      </div>
+      <div class="air-scope-bar">
+        <button id="air-run-pr" class="footer-btn pr-btn-ai-review" type="button" title="Review all PR code changes">&#10022; Review PR</button>
+        <button id="air-run-file" class="footer-btn" type="button" title="Review only the currently open file">Review File</button>
+      </div>
+      <div class="panel-body" id="right-aireview-list">
+        <div class="hint">Click <b>Review PR</b>, <b>Review File</b>, or select lines and press <b>Alt+Q</b> to generate structured PR comment suggestions you can edit and insert as drafts.</div>
+      </div>
     </section>
   </aside>
 
@@ -924,6 +995,94 @@
       <button id="modal-btn-cancel" class="footer-btn" type="button">Cancel</button>
       <button id="modal-btn-ok" class="footer-btn primary" type="button">Create</button>
     </div>
+  </div>
+</div>
+
+<!-- Diff Selection Quick-Ask AI Popover (Alt+Q, web/src/ai-review.js) -->
+<div id="ask-ai-popover" class="ask-ai-popover" hidden role="dialog" aria-label="Ask AI about selection">
+  <div class="ask-ai-head">
+    <span class="sel-chip">Ask AI</span>
+    <span id="ask-ai-ref" class="ask-ai-ref"></span>
+    <span class="grow"></span>
+    <button id="ask-ai-close" class="mini" type="button" title="Close (Esc)">&times;</button>
+  </div>
+  <div class="ask-ai-presets">
+    <button type="button" class="footer-btn" data-air-preset="why">Why is this here?</button>
+    <button type="button" class="footer-btn" data-air-preset="edge-cases">Check edge cases</button>
+    <button type="button" class="footer-btn" data-air-preset="suggest-fix">Suggest fix</button>
+    <button type="button" class="footer-btn ask-ai-preset-accent" data-air-preset="suggest-comments">Suggest PR comments</button>
+  </div>
+  <div class="ask-ai-picker">
+    <select id="ask-ai-harness" class="agent-harness-select" title="Coding harness"></select>
+    <select id="ask-ai-model" class="agent-model-select" title="Model"></select>
+  </div>
+  <div class="ask-ai-input-row">
+    <input id="ask-ai-input" type="text" spellcheck="false" autocomplete="off" placeholder="Ask a custom question about these lines… (Enter)">
+    <button id="ask-ai-send" class="footer-btn primary" type="button">Ask</button>
+  </div>
+</div>
+
+<!-- Commit-to-Commit Compare Modal (web/src/compare.js) -->
+<div id="compare-modal" class="modal-overlay" hidden>
+  <div class="pr-merge-dialog compare-dialog" role="dialog" aria-modal="true" aria-labelledby="cmp-title">
+    <header class="pr-merge-head">
+      <div class="pr-merge-head-text">
+        <h2 id="cmp-title">Compare Commits &amp; Refs</h2>
+        <span id="cmp-summary" class="pr-merge-refs">Pick base and head refs to inspect changed files</span>
+      </div>
+      <button id="cmp-close" class="git-notice-close" type="button" title="Close (Esc)">&times;</button>
+    </header>
+    <div id="cmp-presets" class="cmp-presets"></div>
+    <div class="cmp-pickers">
+      <div class="cmp-field">
+        <label class="pr-merge-label" for="cmp-base-input">Base (from)</label>
+        <input id="cmp-base-input" class="pr-merge-input" list="cmp-refs-list" type="text" spellcheck="false" autocomplete="off" placeholder="Commit SHA, branch, or HEAD~1">
+        <select id="cmp-base-select" class="cmp-ref-select" title="Pick base commit or branch"></select>
+      </div>
+      <button id="cmp-swap" class="footer-btn cmp-swap-btn" type="button" title="Swap base and head">&#8644;</button>
+      <div class="cmp-field">
+        <label class="pr-merge-label" for="cmp-head-input">Head (to)</label>
+        <input id="cmp-head-input" class="pr-merge-input" list="cmp-refs-list" type="text" spellcheck="false" autocomplete="off" placeholder="Commit SHA, branch, or HEAD">
+        <select id="cmp-head-select" class="cmp-ref-select" title="Pick head commit or branch"></select>
+      </div>
+    </div>
+    <datalist id="cmp-refs-list"></datalist>
+    <div class="cmp-toolbar">
+      <input id="cmp-filter" class="pr-merge-input cmp-filter-input" type="text" spellcheck="false" autocomplete="off" placeholder="Filter changed files…">
+      <button id="cmp-run" class="footer-btn pr-btn-merge" type="button">Compare</button>
+    </div>
+    <div id="cmp-err" class="agent-err" hidden></div>
+    <div id="cmp-files" class="cmp-files">
+      <div class="cmp-empty">Choose two refs or a preset above and click <b>Compare</b>.</div>
+    </div>
+  </div>
+</div>
+
+<!-- Hands-Free Verify Loop Modal (web/src/verify.js) -->
+<div id="verify-modal" class="modal-overlay" hidden>
+  <div class="pr-merge-dialog verify-dialog" role="dialog" aria-modal="true" aria-labelledby="vfy-title">
+    <header class="pr-merge-head">
+      <div class="pr-merge-head-text">
+        <h2 id="vfy-title">Verify Build &amp; Tests</h2>
+        <span id="vfy-run-state" class="pr-merge-refs">Ready</span>
+      </div>
+      <button id="vfy-close" class="git-notice-close" type="button" title="Close (Esc)">&times;</button>
+    </header>
+    <label class="pr-merge-label" for="vfy-cmd-input">Verify command (explicitly approved before running)</label>
+    <div class="vfy-cmd-row">
+      <input id="vfy-cmd-input" class="pr-merge-input" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. go test ./... or npm test">
+      <button id="vfy-run-btn" class="footer-btn pr-btn-merge" type="button">Run</button>
+      <button id="vfy-cancel-btn" class="footer-btn" type="button" hidden>Cancel</button>
+    </div>
+    <div id="vfy-suggestions" class="vfy-suggestions"></div>
+    <label class="vfy-auto-label">
+      <input type="checkbox" id="vfy-auto-run">
+      <span>Auto-run this command after Batch Apply or Pull</span>
+    </label>
+    <pre id="vfy-output" class="vfy-output">No output yet.</pre>
+    <footer class="pr-merge-foot">
+      <button id="vfy-fix-ai-btn" class="footer-btn pr-btn-batch-apply" type="button" hidden>Fix failing test with AI</button>
+    </footer>
   </div>
 </div>
 

@@ -26,6 +26,7 @@ export const SEL_KEYS = {
   KeyR: 'review-comment',
   KeyT: 'thread',
   KeyP: 'understand',
+  KeyQ: 'ask-ai',
   KeyM: 'copy-markdown',
   KeyS: 'copy-source',
 };
@@ -51,6 +52,10 @@ export function getReviewHandler() { return reviewHandler; }
 /* One-way registration for Code Understanding pseudocode view (understanding.js). */
 let understandHandler = null;
 export function setUnderstandHandler(fn) { understandHandler = fn; }
+
+/* One-way registration for Quick-Ask AI selection popover (ai-review.js). */
+let askAIHandler = null;
+export function setAskAIHandler(fn) { askAIHandler = fn; }
 
 let current = null;   // the selection the bar is showing, or null when it is not
 let pinnedInfo = null; // the line a gutter button opened the menu for; independent of any text selection
@@ -336,6 +341,15 @@ export function runSelectionAction(act, triggerBtn = null, override = null) {
         return true;
       }
     }
+    if (act === 'ask-ai') {
+      const d = doc_();
+      if (d && askAIHandler) {
+        const line = (mdviewEl && !mdviewEl.hidden) ? previewTopLine() : (d.cur || 1);
+        const text = lineToText((d.lines && d.lines[line - 1]) || '');
+        askAIHandler({ text, l1: line, l2: line, path: d.path, side: 'RIGHT' });
+        return true;
+      }
+    }
     return false;
   }
   const { text, path } = target;
@@ -384,6 +398,9 @@ export function runSelectionAction(act, triggerBtn = null, override = null) {
   } else if (act === 'understand') {
     if (!understandHandler) return false;
     understandHandler(target);
+  } else if (act === 'ask-ai') {
+    if (!askAIHandler) return false;
+    askAIHandler(target);
   } else if (act === 'usages') {
     findReferences(text.split(/\s+/)[0] || text);
   } else {
@@ -413,6 +430,7 @@ export function openLineMenu(info, x, y) {
 // Exported so pr.js can append "Add Review Comment" in a PR review session
 // without selbar needing to know PR review exists.
 export const SEL_MENU_ITEMS = [
+  { sel: 'ask-ai', label: 'Ask AI…', keys: 'Alt+Q', forCode: true },
   { sel: 'understand', label: 'Explain as Pseudocode', keys: 'Alt+P', forCode: true },
   { sel: 'thread', label: 'Start Agent Thread', keys: 'Alt+T' },
   { sel: 'agent-edit', label: 'Edit Inline', keys: 'Alt+E' },

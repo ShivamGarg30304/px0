@@ -18,7 +18,10 @@ import { SEL_KEYS, runSelectionAction, selectAll, clearSelectAll, copySelectAll,
 import { cycleTheme } from './theme.js';
 import { previewing, togglePreview, previewKey, selectPreview } from './markdown.js';
 import { exitMermaidFullscreen } from './mermaid.js';
-import { toggleDiff, stepDiffHunk, stepChangedFile } from './diff.js';
+import { toggleDiff, stepDiffHunk, stepChangedFile, toggleFileViewed, stepNextUnviewedFile } from './diff.js';
+import { closeAskAIPopover } from './ai-review.js';
+import { closeVerifyModal } from './verify.js';
+import { isCompareOpen, closeCompare } from './compare.js';
 import { openSettings, closeSettings, isSettingsOpen } from './settings.js';
 import { handleVimKeyDown, isVimEnabled, getVimMode, showVimHelp, closeVimHelp } from './vim.js';
 import { handleImageKey } from './imageview.js';
@@ -50,7 +53,10 @@ export const SHORTCUTS = [
   [['Mod+C'], 'Copy selection (source / formatted text)'],
   [['Alt+C', 'Alt+A'], 'Copy selection ref / with context'], [['Alt+U'], 'Find usages of selection'],
   [['Alt+E'], 'Edit selection inline'],
+  [['Alt+Q'], 'Ask AI / suggest PR comments on selection'],
   [['Alt+T'], 'Start a thread on the selection'],
+  [['Alt+V'], 'Toggle current file viewed'],
+  [['Alt+N'], 'Jump to next unviewed file'],
   [['Right click'], 'Selection actions at the pointer'],
   [['Mod+Home|Mod+Up', 'Mod+End|Mod+Down'], 'Top / bottom of file'],
   [['Home|Mod+Left', 'End|Mod+Right'], 'Start / end of line'],
@@ -116,6 +122,9 @@ export function initShortcuts() {
 
     if (e.key === 'Escape') {
       if (exitMermaidFullscreen()) return;
+      if (!$('#ask-ai-popover')?.hidden) { closeAskAIPopover(); return; }
+      if (isCompareOpen()) { closeCompare(); return; }
+      if (!$('#verify-modal')?.hidden) { closeVerifyModal(); return; }
       const lb = $('#img-lightbox');
       if (lb && !lb.hidden) { lb.hidden = true; return; }
       if (!$('#vim-helpsheet')?.hidden) { closeVimHelp(); return; }
@@ -215,6 +224,19 @@ export function initShortcuts() {
     if (e.altKey && !mod && !e.shiftKey && e.code === 'KeyM') {
       e.preventDefault();
       togglePreview();
+      return;
+    }
+    if (e.altKey && !mod && !e.shiftKey && e.code === 'KeyV') {
+      const d = doc_();
+      if (d?.path) {
+        e.preventDefault();
+        toggleFileViewed(d.path);
+        return;
+      }
+    }
+    if (e.altKey && !mod && !e.shiftKey && e.code === 'KeyN') {
+      e.preventDefault();
+      stepNextUnviewedFile();
       return;
     }
 

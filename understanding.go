@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -1112,6 +1113,7 @@ const understandingFlowSchemaInstructions = `Respond with ONLY a single fenced `
       "file": "relative/path/from/repo/root.ext",
       "startLine": 10,
       "endLine": 42,
+      "change": "added | modified | removed | unchanged",
       "pseudocode": "def read_wire_message(socket):  # L10-L42\n    header = socket.read_exact(16)  # L18\n    validate_message_size(header.length)  # L24\n    payload = socket.read_exact(header.length - 16)  # L31\n    return WireMessage(header, payload)  # L40"
     }
   ],
@@ -1138,7 +1140,7 @@ CRITICAL QUALITY RULES (write for a human engineer who wants to understand the c
 6. VERIFY EVERY FILE & LINE: Investigate the real repository before answering. Every ` + "`file`" + `, ` + "`startLine`" + `, ` + "`endLine`" + `, and ` + "`# L<n>`" + ` anchor MUST exist in the repo.
 7. Do NOT modify any files in the repository.`
 
-func buildUnderstandingFlowPrompt(question, rel string, startLine, endLine int) string {
+func buildUnderstandingFlowPrompt(question, rel string, startLine, endLine int, prDiffCtx string) string {
 	var b strings.Builder
 	b.WriteString("You are tracing a codebase to answer an engineer's question as a left-to-right flow diagram with pseudocode for each step.\n\n")
 	fmt.Fprintf(&b, "QUESTION: %s\n", question)
@@ -1149,8 +1151,85 @@ func buildUnderstandingFlowPrompt(question, rel string, startLine, endLine int) 
 			fmt.Fprintf(&b, "STARTING ANCHOR: `%s`\n", rel)
 		}
 	}
+	if strings.TrimSpace(prDiffCtx) != "" {
+		b.WriteString("\nPR / CHANGES DIFF CONTEXT (mark each node's `change` field accurately as `added`, `modified`, `removed`, or `unchanged` based on whether this PR/diff alters that stage):\n")
+		b.WriteString(prDiffCtx)
+		b.WriteString("\n")
+	}
 	b.WriteString("\n")
 	b.WriteString(understandingFlowSchemaInstructions)
+	return b.String()
+}
+
+func (s *Server) buildUnderstandingPRDiffContext(excludeAssets bool) string {
+	patterns := parseAssetPatterns(prAssetPatternString())
+	var b strings.Builder
+	maxBytes := 14 << 10
+	if runtime.GOOS == "windows" {
+		maxBytes = 4500
+	}
+	if s.pr != nil {
+		s.pr.mu.Lock()
+		title, num, base, head, fast := s.pr.meta.Title, s.pr.meta.Number, s.pr.meta.BaseRef, s.pr.meta.HeadRef, s.pr.fastMode
+		s.pr.mu.Unlock()
+		fmt.Fprintf(&b, "Pull Request #%d: %s (%s -> %s)\n", num, title, head, base)
+		if fast {
+			for _, f := range s.pr.FastFiles() {
+				if excludeAssets && isAssetPath(f.Path, patterns) {
+					continue
+				}
+				if b.Len() >= maxBytes {
+					b.WriteString("\n[Diff truncated]\n")
+					break
+				}
+				fmt.Fprintf(&b, "\n--- %s (%s +%d -%d) ---\n", f.Path, f.Status, f.Additions, f.Deletions)
+				patch := f.Patch
+				if len(patch) > 4000 {
+					patch = patch[:4000] + "\n...[truncated]..."
+				}
+				b.WriteString(patch)
+				if !strings.HasSuffix(patch, "\n") {
+					b.WriteByte('\n')
+				}
+			}
+			return b.String()
+		}
+	}
+	root := s.ix.Root()
+	diffBase := s.getDiffBase()
+	prHeadSHA := s.getPRHeadSHA()
+	files := s.ix.PRFiles()
+	if len(files) == 0 {
+		files = s.ix.GitStatusMap()
+	}
+	names := make([]string, 0, len(files))
+	for p := range files {
+		if excludeAssets && isAssetPath(p, patterns) {
+			continue
+		}
+		names = append(names, p)
+	}
+	sort.Strings(names)
+	for _, rel := range names {
+		if b.Len() >= maxBytes {
+			b.WriteString("\n[Diff truncated]\n")
+			break
+		}
+		diff := ""
+		if s.pr != nil && prHeadSHA != "" {
+			diff = gitDiffBetween(root, rel, diffBase, prHeadSHA)
+		}
+		if diff == "" {
+			diff = gitDiffAgainst(root, rel, diffBase)
+		}
+		if strings.TrimSpace(diff) == "" {
+			continue
+		}
+		if len(diff) > 4000 {
+			diff = diff[:4000] + "\n...[truncated]..."
+		}
+		fmt.Fprintf(&b, "\n--- %s (%s) ---\n%s\n", rel, files[rel], diff)
+	}
 	return b.String()
 }
 
@@ -1176,10 +1255,12 @@ func (s *Server) handleUnderstandingAsk(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var body struct {
-		Question  string `json:"question"`
-		Path      string `json:"path"`
-		StartLine int    `json:"startLine"`
-		EndLine   int    `json:"endLine"`
+		Question      string `json:"question"`
+		Path          string `json:"path"`
+		StartLine     int    `json:"startLine"`
+		EndLine       int    `json:"endLine"`
+		PRDiff        bool   `json:"prDiff"`
+		ExcludeAssets *bool  `json:"excludeAssets"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&body); err != nil {
 		fail(w, http.StatusBadRequest, "bad request")
@@ -1199,7 +1280,15 @@ func (s *Server) handleUnderstandingAsk(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	prompt := buildUnderstandingFlowPrompt(question, rel, body.StartLine, body.EndLine)
+	prDiffCtx := ""
+	if body.PRDiff {
+		excl := true
+		if body.ExcludeAssets != nil {
+			excl = *body.ExcludeAssets
+		}
+		prDiffCtx = s.buildUnderstandingPRDiffContext(excl)
+	}
+	prompt := buildUnderstandingFlowPrompt(question, rel, body.StartLine, body.EndLine, prDiffCtx)
 	t, err := s.threads.CreateUnderstanding(question, prompt, abs, rel, body.StartLine, body.EndLine)
 	if err != nil {
 		fail(w, threadStatus(err), err.Error())

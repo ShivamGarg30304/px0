@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -439,6 +440,38 @@ func (m *agentManager) StartPrompt(label, prompt string) (*agentJob, error) {
 	return m.Job(job.ID), nil
 }
 
+// windowsPromptArgLimit stays safely below cmd.exe's 8,191-char limit (for
+// .cmd/.bat harness shims like gemini.cmd / codex.cmd) and CreateProcess's
+// 32,767-char limit (for native binaries like agy.exe / claude.exe).
+const windowsPromptArgLimit = 7000
+
+// preparePromptForExec guards against Windows ERROR_FILENAME_EXCED_RANGE
+// ("The filename or extension is too long") when a large prompt is passed on
+// the command line. When a prompt exceeds windowsPromptArgLimit on Windows, it
+// is written to an OS temp file outside the workspace and replaced with a
+// short pointer prompt; cleanup removes the temp file after harness.Run exits.
+func preparePromptForExec(prompt string) (execPrompt string, cleanup func()) {
+	if runtime.GOOS != "windows" || len(prompt) <= windowsPromptArgLimit {
+		return prompt, func() {}
+	}
+	f, err := os.CreateTemp("", "px0-prompt-*.md")
+	if err != nil {
+		// Fall back to safe truncation so CreateProcess still succeeds.
+		cut := windowsPromptArgLimit - 80
+		return prompt[:cut] + "\n\n[Prompt truncated to fit Windows command-line limit]", func() {}
+	}
+	tmpPath := f.Name()
+	_, wErr := f.WriteString(prompt)
+	cErr := f.Close()
+	if wErr != nil || cErr != nil {
+		_ = os.Remove(tmpPath)
+		cut := windowsPromptArgLimit - 80
+		return prompt[:cut] + "\n\n[Prompt truncated to fit Windows command-line limit]", func() {}
+	}
+	pointer := fmt.Sprintf("Read the full instructions and context in %s and follow every rule in it exactly. Do not mention the temporary file in your answer.", tmpPath)
+	return pointer, func() { _ = os.Remove(tmpPath) }
+}
+
 func (m *agentManager) run(ctx context.Context, cancel context.CancelFunc, job *agentJob, template []string, prompt string) {
 	defer cancel()
 	defer func() {
@@ -460,7 +493,10 @@ func (m *agentManager) run(ctx context.Context, cancel context.CancelFunc, job *
 	stdoutStreamer := newLineStreamer(job.out, ui.Faint("│", os.Stdout), os.Stdout)
 	stderrStreamer := newLineStreamer(job.stderr, ui.Dim("│", os.Stdout), os.Stdout)
 
-	res := harness.Run(ctx, harness.Command{Name: job.Harness, Args: template}, prompt, harness.Options{
+	execPrompt, cleanupPrompt := preparePromptForExec(prompt)
+	defer cleanupPrompt()
+
+	res := harness.Run(ctx, harness.Command{Name: job.Harness, Args: template}, execPrompt, harness.Options{
 		Dir:      m.root,
 		Timeout:  agentTimeout,
 		LogBytes: agentLogBytes,
@@ -1649,7 +1685,10 @@ func (tm *threadManager) runTurn(ctx context.Context, cancel context.CancelFunc,
 	stderr := &tailBuffer{max: agentLogBytes}
 	sink := &threadSink{tm: tm, tid: r.tid, turn: r.turn, harness: r.name}
 
-	res := harness.Run(ctx, harness.Command{Name: r.name, Args: argv, Model: r.model}, prompt, harness.Options{
+	execPrompt, cleanupPrompt := preparePromptForExec(prompt)
+	defer cleanupPrompt()
+
+	res := harness.Run(ctx, harness.Command{Name: r.name, Args: argv, Model: r.model}, execPrompt, harness.Options{
 		Dir:      tm.root,
 		Timeout:  threadTurnTimeout,
 		LogBytes: agentLogBytes,

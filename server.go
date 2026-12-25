@@ -85,6 +85,8 @@ type Server struct {
 	workbenchURL string // the workbench's base path, when this px0 is one of its workspaces
 
 	pseudoCache *pseudocodeCache
+	aiReview    *aiReviewManager
+	verify      *verifyManager
 
 	lastReq atomic.Int64 // unix nanos of the most recent request
 
@@ -243,6 +245,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc(s.routePath("/api/pr/comments/review-reply"), s.handlePRReviewCommentReply)
 	s.mux.HandleFunc(s.routePath("/api/pr/comments/resolve"), s.handlePRReviewThreadResolve)
 	s.mux.HandleFunc(s.routePath("/api/pr/checkout-local"), s.handlePRCheckoutLocal)
+	s.mux.HandleFunc(s.routePath("/api/pr/viewed"), s.handlePRViewed)
+	s.mux.HandleFunc(s.routePath("/api/pr/mark-reviewed"), s.handlePRMarkReviewed)
+	s.mux.HandleFunc(s.routePath("/api/pr/incremental"), s.handlePRIncremental)
+	s.mux.HandleFunc(s.routePath("/api/compare/files"), s.handleCompareFiles)
+	s.mux.HandleFunc(s.routePath("/api/compare/refs"), s.handleCompareRefs)
+	s.mux.HandleFunc(s.routePath("/api/pr/ai/suggest-comments"), s.handlePRAISuggestComments)
+	s.mux.HandleFunc(s.routePath("/api/pr/ai/suggestions"), s.handlePRAISuggestions)
+	s.mux.HandleFunc(s.routePath("/api/pr/ai/cancel"), s.handlePRAICancel)
+	s.mux.HandleFunc(s.routePath("/api/verify/status"), s.handleVerifyStatus)
+	s.mux.HandleFunc(s.routePath("/api/verify/run"), s.handleVerifyRun)
+	s.mux.HandleFunc(s.routePath("/api/verify/cancel"), s.handleVerifyCancel)
 	s.mux.HandleFunc(s.routePath("/api/pr/merge-status"), s.handlePRMergeStatus)
 	s.mux.HandleFunc(s.routePath("/api/pr/merge"), s.handlePRMerge)
 	s.mux.HandleFunc(s.routePath("/api/pr/merge-message"), s.handlePRMergeMessage)
@@ -265,6 +278,8 @@ func NewServer(ix *Index, lsp *lspManager, basePaths ...string) *Server {
 	s.gitWatcher = NewGitWatcher(ix)
 	s.gitWatcher.Start(context.Background())
 	s.pseudoCache = newPseudocodeCache(64)
+	s.aiReview = newAIReviewManager()
+	s.verify = newVerifyManager()
 	s.registerRoutes()
 	s.lastReq.Store(time.Now().UnixNano())
 	go s.scavenge()
@@ -678,14 +693,21 @@ func (s *Server) SetPR(p *prSession) {
 			s.session = prs
 		}
 		if s.session != nil {
+			ws := s.session.Get()
 			p.mu.Lock()
-			if len(p.comments) == 0 && len(s.session.Get().Drafts) > 0 {
-				p.comments = append([]prComment(nil), s.session.Get().Drafts...)
+			if len(p.comments) == 0 && len(ws.Drafts) > 0 {
+				p.comments = append([]prComment(nil), ws.Drafts...)
 				for _, c := range p.comments {
 					if c.ID > p.nextID {
 						p.nextID = c.ID
 					}
 				}
+			}
+			if len(p.viewedFiles) == 0 && len(ws.ViewedFiles) > 0 {
+				p.viewedFiles = copyStringMap(ws.ViewedFiles)
+			}
+			if p.lastReviewedSHA == "" && ws.LastReviewedSHA != "" {
+				p.lastReviewedSHA = ws.LastReviewedSHA
 			}
 			p.mu.Unlock()
 		}
@@ -1306,7 +1328,11 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 			// A file a local commit deleted has nothing on disk, so the normal
 			// working-tree check below can't vouch for it. Its commit diff can.
 			if ref := q.Get("ref"); ref != "" {
-				diffAvail = gitDiffCommit(s.ix.Root(), rel, ref) != ""
+				if base := q.Get("base"); base != "" && validGitRef(base) && validGitRef(ref) {
+					diffAvail = gitDiffBetween(s.ix.Root(), rel, base, ref) != ""
+				} else {
+					diffAvail = gitDiffCommit(s.ix.Root(), rel, ref) != ""
+				}
 			} else if avail, ok := s.ix.HasDiffAvailable(rel, diffBase, s.pr != nil); ok {
 				diffAvail = avail
 			} else if s.pr != nil {
@@ -1371,7 +1397,7 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 		diffBase := s.getDiffBase()
 		prHeadSHA := s.getPRHeadSHA()
 		if ref := q.Get("ref"); ref != "" {
-			if base := q.Get("base"); base != "" && validSHA(base) && validSHA(ref) {
+			if base := q.Get("base"); base != "" && validGitRef(base) && validGitRef(ref) {
 				diffAvail = gitDiffBetween(s.ix.Root(), rel, base, ref) != ""
 			} else {
 				// Pinned to one commit: what matters is whether that commit touched
@@ -1795,14 +1821,21 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.pr != nil && s.pr.IsFast() {
-		fd, ok := s.pr.FastDiff(rel)
+		ref := r.URL.Query().Get("ref")
+		base := r.URL.Query().Get("base")
 		diff := ""
-		if ok {
+		if base != "" && ref != "" {
+			if fd, ok := s.pr.IncrementalDiff(base, ref, rel); ok {
+				diff = fd.Patch
+			}
+		} else if fd, ok := s.pr.FastDiff(rel); ok {
 			diff = fd.Patch
 		}
 		hunks := render.HighlightDiff(rel, diff)
 		writeJSON(w, map[string]any{
 			"path":      rel,
+			"ref":       ref,
+			"base":      base,
 			"diff":      diff,
 			"hunks":     hunks,
 			"prDiff":    diff,
@@ -1819,7 +1852,7 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 	if ref := r.URL.Query().Get("ref"); ref != "" {
 		base := r.URL.Query().Get("base")
 		var diff string
-		if base != "" && validSHA(base) && validSHA(ref) {
+		if base != "" && validGitRef(base) && validGitRef(ref) {
 			diff = gitDiffBetween(s.ix.Root(), rel, base, ref)
 		} else {
 			diff = gitDiffCommit(s.ix.Root(), rel, ref)
@@ -2894,10 +2927,135 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleCompareRefs returns recent commits, branches, tags, and PR presets so
+// the Commit Compare modal offers one-click pickers instead of blank text boxes.
+func (s *Server) handleCompareRefs(w http.ResponseWriter, r *http.Request) {
+	type preset struct {
+		Label string `json:"label"`
+		Base  string `json:"base"`
+		Head  string `json:"head"`
+	}
+	presets := []preset{}
+	if s.pr != nil {
+		s.pr.mu.Lock()
+		diffBase := s.pr.diffBase
+		headSHA := s.pr.meta.HeadSHA
+		baseRef := s.pr.meta.BaseRef
+		headRef := s.pr.meta.HeadRef
+		lastRev := s.pr.lastReviewedSHA
+		s.pr.mu.Unlock()
+		if diffBase != "" && headSHA != "" {
+			presets = append(presets, preset{
+				Label: fmt.Sprintf("Full PR (%s → %s)", baseRef, headRef),
+				Base:  diffBase,
+				Head:  headSHA,
+			})
+		}
+		if lastRev != "" && headSHA != "" && lastRev != headSHA {
+			presets = append(presets, preset{
+				Label: "Since last review",
+				Base:  lastRev,
+				Head:  headSHA,
+			})
+		}
+	}
+	commits := []GitCommit{}
+	branches := []string{}
+	tags := []string{}
+	if gitAvailable(s.ix.Root()) {
+		commits = gitRecentCommits(s.ix.Root(), 25)
+		branches, tags = gitCompareRefs(s.ix.Root())
+		if len(commits) >= 2 {
+			presets = append(presets, preset{
+				Label: "Latest commit (HEAD~1 → HEAD)",
+				Base:  "HEAD~1",
+				Head:  "HEAD",
+			})
+		}
+		if len(commits) >= 6 {
+			presets = append(presets, preset{
+				Label: "Last 5 commits (HEAD~5 → HEAD)",
+				Base:  "HEAD~5",
+				Head:  "HEAD",
+			})
+		}
+	}
+	writeJSON(w, map[string]any{
+		"presets":  presets,
+		"commits":  commits,
+		"branches": branches,
+		"tags":     tags,
+		"fastMode": s.pr != nil && s.pr.IsFast(),
+	})
+}
+
+// handleCompareFiles lists files changed between two arbitrary git refs
+// (commit SHAs, branches, tags) for the commit-to-commit compare view.
+func (s *Server) handleCompareFiles(w http.ResponseWriter, r *http.Request) {
+	base := strings.TrimSpace(r.URL.Query().Get("base"))
+	head := strings.TrimSpace(r.URL.Query().Get("head"))
+	if !validGitRef(base) || !validGitRef(head) {
+		fail(w, http.StatusBadRequest, "valid base and head refs are required")
+		return
+	}
+	if s.pr != nil && s.pr.IsFast() {
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		s.pr.mu.Lock()
+		provider, target, token := s.pr.provider, s.pr.target, s.pr.token
+		s.pr.mu.Unlock()
+		diffs, err := provider.CompareCommits(ctx, target, token, base, head)
+		if err != nil {
+			fail(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		s.pr.mu.Lock()
+		s.pr.incrementalBase = base
+		s.pr.incrementalHead = head
+		s.pr.incrementalFiles = make(map[string]PRFileDiff, len(diffs))
+		files := make([]CommitFile, 0, len(diffs))
+		for _, d := range diffs {
+			s.pr.incrementalFiles[d.Path] = d
+			files = append(files, CommitFile{
+				Path:   d.Path,
+				Status: d.Status,
+				From:   d.OldPath,
+				Add:    d.Additions,
+				Del:    d.Deletions,
+				Binary: d.Binary,
+			})
+		}
+		s.pr.mu.Unlock()
+		writeJSON(w, map[string]any{"base": base, "head": head, "files": files})
+		return
+	}
+	if !gitAvailable(s.ix.Root()) {
+		fail(w, http.StatusBadRequest, "git is not available in this workspace")
+		return
+	}
+	// Verify both refs resolve so typos return a clear 400 instead of "0 files".
+	if err := gitCmd(s.ix.Root(), "rev-parse", "--verify", base+"^{commit}").Run(); err != nil {
+		fail(w, http.StatusBadRequest, "unknown base ref: "+base)
+		return
+	}
+	if err := gitCmd(s.ix.Root(), "rev-parse", "--verify", head+"^{commit}").Run(); err != nil {
+		fail(w, http.StatusBadRequest, "unknown head ref: "+head)
+		return
+	}
+	files := gitCompareFiles(s.ix.Root(), base, head)
+	if files == nil {
+		files = []CommitFile{}
+	}
+	writeJSON(w, map[string]any{"base": base, "head": head, "files": files})
+}
+
 // CloseThreads stops every thread turn still running at shutdown.
 func (s *Server) CloseThreads() {
 	if s.threads != nil {
 		s.threads.Close()
+	}
+	if s.verify != nil {
+		s.verify.Cancel()
 	}
 }
 
@@ -3163,10 +3321,12 @@ type SessionTab struct {
 // the list of open tabs, the currently active tab index, expanded directory tree paths,
 // and any unsaved PR review comment drafts.
 type WorkspaceSession struct {
-	Tabs     []SessionTab `json:"tabs"`
-	Active   int          `json:"active"`
-	OpenDirs []string     `json:"openDirs"`
-	Drafts   []prComment  `json:"drafts,omitempty"`
+	Tabs            []SessionTab      `json:"tabs"`
+	Active          int               `json:"active"`
+	OpenDirs        []string          `json:"openDirs"`
+	Drafts          []prComment       `json:"drafts,omitempty"`
+	ViewedFiles     map[string]string `json:"viewedFiles,omitempty"`
+	LastReviewedSHA string            `json:"lastReviewedSha,omitempty"`
 }
 
 // sessionDir returns the directory holding session files: XDG_STATE_HOME/px0/sessions
@@ -3268,6 +3428,9 @@ func cloneSession(ws WorkspaceSession) WorkspaceSession {
 	}
 	if ws.Drafts != nil {
 		ws.Drafts = append([]prComment(nil), ws.Drafts...)
+	}
+	if ws.ViewedFiles != nil {
+		ws.ViewedFiles = copyStringMap(ws.ViewedFiles)
 	}
 	return ws
 }

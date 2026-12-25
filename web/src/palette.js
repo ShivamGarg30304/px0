@@ -23,6 +23,10 @@ import { getSelectedRangeInfo } from './selbar.js';
 import { enterEditMode, exitEditMode, saveActiveFile } from './editview.js';
 import { promptNewItem } from './newitem.js';
 import { navigateToTips, showTipWidget } from './tips.js';
+import { openCompareDialog } from './compare.js';
+import { runAISuggestComments } from './ai-review.js';
+import { openVerifyModal } from './verify.js';
+import { stepNextUnviewedFile } from './diff.js';
 
 export const overlay = $('#overlay');
 export const palInput = $('#pal');
@@ -104,6 +108,10 @@ export const COMMANDS = [
   { name: withKeys('Threads: Start New Thread ({Alt+T} on a selection)'), run: () => newThread(null) },
   { name: 'Threads: Delete Current Thread', run: deleteCurrentThread },
   { name: 'Git: Open Pull Request…', run: () => openPalette('openpr', '') },
+  { name: 'Git: Compare Commits…', run: () => openCompareDialog() },
+  { name: 'PR: Review with AI (Suggest Comments)', run: () => runAISuggestComments({ scope: 'pr' }) },
+  { name: 'PR: Run Verify Command…', run: () => openVerifyModal() },
+  { name: withKeys('PR: Next Unviewed File ({Alt+N})'), run: () => stepNextUnviewedFile() },
   { name: 'Preferences: Toggle Vim Keybindings', run: () => setVimModeEnabled(!isVimEnabled(), true) },
   { name: 'Help: Vim Keybindings Cheat Sheet', run: showVimHelp },
   { name: 'Help: Tips & Tricks (All Tips)', run: () => navigateToTips() },

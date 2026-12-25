@@ -14,6 +14,7 @@ const MAX_ZOOM = 2.0;
 
 const VALID_NODE_KINDS = new Set(['entry', 'process', 'decision', 'io', 'state', 'exit']);
 const VALID_EDGE_KINDS = new Set(['normal', 'branch', 'error', 'async']);
+const VALID_NODE_CHANGES = new Set(['added', 'modified', 'removed', 'unchanged']);
 
 // Extracts a structured flow graph JSON object from an AI reply (fenced ```json or raw JSON).
 export function extractFlowGraph(raw) {
@@ -67,6 +68,8 @@ function tryParseFlowJson(text) {
     const kind = VALID_NODE_KINDS.has(String(n.kind || '').toLowerCase())
       ? String(n.kind).toLowerCase()
       : (i === 0 ? 'entry' : 'process');
+    const rawChange = String(n.change || '').toLowerCase();
+    const change = VALID_NODE_CHANGES.has(rawChange) ? rawChange : '';
     const startLine = Math.max(0, parseInt(n.startLine, 10) || 0);
     const endLine = Math.max(startLine, parseInt(n.endLine, 10) || startLine);
     nodes.push({
@@ -77,6 +80,7 @@ function tryParseFlowJson(text) {
       input: String(n.input || '').trim(),
       output: String(n.output || '').trim(),
       kind,
+      change,
       file: String(n.file || '').trim().replace(/^\/+/, ''),
       startLine,
       endLine,
@@ -721,7 +725,8 @@ export class FlowGraphView {
 
     orderedNodes.forEach((node, idx) => {
       const card = document.createElement('article');
-      card.className = `fg-card fg-kind-${node.kind}${this.compact ? ' is-compact' : ''}`;
+      const changeCls = node.change && node.change !== 'unchanged' ? ` fg-change-${node.change}` : '';
+      card.className = `fg-card fg-kind-${node.kind}${changeCls}${this.compact ? ' is-compact' : ''}`;
       card.dataset.nodeId = node.id;
       card.style.width = `${CARD_WIDTH}px`;
       card.style.setProperty('--fg-delay', `${Math.min(idx * 45, 420)}ms`);
@@ -730,6 +735,9 @@ export class FlowGraphView {
       const layerBadge = node.layer
         ? `<span class="fg-layer-pill">${esc(stepNum)} · ${esc(node.layer)}</span>`
         : `<span class="fg-layer-pill">${esc(stepNum)} · ${esc(node.kind)}</span>`;
+      const changeBadge = node.change && node.change !== 'unchanged'
+        ? `<span class="fg-change-badge fg-cb-${esc(node.change)}" title="Changed in PR diff">${esc(node.change)}</span>`
+        : '';
 
       const lineSuffix = node.startLine > 0
         ? (node.endLine > node.startLine ? `:${node.startLine}-${node.endLine}` : `:${node.startLine}`)
@@ -760,6 +768,7 @@ export class FlowGraphView {
           <div class="fg-card-meta">
             <span class="fg-kind-dot" title="${esc(node.kind)}"></span>
             ${layerBadge}
+            ${changeBadge}
             <div class="fg-card-actions">
               ${hasPseudo ? `<button type="button" class="fg-card-btn" data-act="collapse" title="Toggle pseudocode" aria-label="Toggle pseudocode">
                 <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
@@ -1076,4 +1085,118 @@ export class FlowGraphView {
       path.setAttribute('marker-end', active ? 'url(#fg-arrow-active)' : `url(#fg-arrow-${kind})`);
     }
   }
+}
+
+/* ---------- Flow Graph Exporters (Mermaid, Markdown, SVG) ---------- */
+
+function fgMermaidSafeId(id) {
+  return 'n_' + String(id || 'node').replace(/[^A-Za-z0-9_]/g, '_');
+}
+
+function fgMermaidQuote(text) {
+  return String(text || '').replace(/"/g, "'").replace(/\r?\n/g, ' ');
+}
+
+export function exportFlowAsMermaid(graph) {
+  if (!graph?.nodes?.length) return '';
+  const lines = ['flowchart LR'];
+  for (const n of graph.nodes) {
+    const id = fgMermaidSafeId(n.id);
+    const loc = n.file ? ` (${n.file}${n.startLine ? ':' + n.startLine : ''})` : '';
+    const chg = n.change && n.change !== 'unchanged' ? ` [${n.change.toUpperCase()}]` : '';
+    const label = fgMermaidQuote(n.title + loc + chg);
+    lines.push(`  ${id}["${label}"]`);
+  }
+  for (const e of graph.edges || []) {
+    const from = fgMermaidSafeId(e.from);
+    const to = fgMermaidSafeId(e.to);
+    const arrow = e.kind === 'async' ? '-.->' : '-->';
+    if (e.label) {
+      lines.push(`  ${from} ${arrow}|"${fgMermaidQuote(e.label)}"| ${to}`);
+    } else {
+      lines.push(`  ${from} ${arrow} ${to}`);
+    }
+  }
+  const changed = graph.nodes.filter(n => n.change && n.change !== 'unchanged');
+  if (changed.length) {
+    lines.push('  classDef added stroke:#22c55e,stroke-width:2px');
+    lines.push('  classDef modified stroke:#f59e0b,stroke-width:2px');
+    lines.push('  classDef removed stroke:#ef4444,stroke-width:2px');
+    for (const n of changed) {
+      lines.push(`  class ${fgMermaidSafeId(n.id)} ${n.change}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export function exportFlowAsMarkdown(graph) {
+  if (!graph?.nodes?.length) return '';
+  const out = [];
+  out.push(`# ${graph.title || 'Code Understanding Flow'}`);
+  if (graph.summary) out.push('', graph.summary);
+  out.push('', '```mermaid', exportFlowAsMermaid(graph), '```', '');
+  graph.nodes.forEach((n, i) => {
+    const loc = n.file ? ` (\`${n.file}${n.startLine ? ':' + n.startLine + (n.endLine > n.startLine ? '-' + n.endLine : '') : ''}\`)` : '';
+    const chg = n.change && n.change !== 'unchanged' ? ` **[${n.change}]**` : '';
+    out.push(`## ${i + 1}. ${n.title}${chg}${loc}`);
+    if (n.summary) out.push('', n.summary);
+    if (n.input || n.output) {
+      out.push('', `- **Flow:** ${n.input || '—'} -> ${n.output || '—'}`);
+    }
+    if (n.pseudocode) {
+      out.push('', '```python', n.pseudocode, '```');
+    }
+    out.push('');
+  });
+  return out.join('\n').trim() + '\n';
+}
+
+function fgXmlEsc(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+export function exportFlowAsSVG(flowView) {
+  if (!flowView?.graph || !flowView?.layout) return '';
+  const cs = getComputedStyle(document.documentElement);
+  const bg = cs.getPropertyValue('--bg').trim() || '#1e1e2e';
+  const cardBg = cs.getPropertyValue('--bg2').trim() || '#252536';
+  const border = cs.getPropertyValue('--line').trim() || '#3b3b52';
+  const fg = cs.getPropertyValue('--fg').trim() || '#cdd6f4';
+  const dim = cs.getPropertyValue('--dim').trim() || '#9399b2';
+  const accent = cs.getPropertyValue('--accent').trim() || '#89b4fa';
+
+  const w = Math.max(640, flowView.stageW || 960);
+  const h = Math.max(320, flowView.stageH || 480);
+  const parts = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
+    `<rect width="100%" height="100%" fill="${fgXmlEsc(bg)}"/>`,
+    `<defs><marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="${fgXmlEsc(dim)}"/></marker></defs>`,
+  ];
+  for (const e of flowView.layout.edges || []) {
+    const g = flowView._edgeGeometry(e);
+    if (!g) continue;
+    const stroke = e.kind === 'error' ? '#ef4444' : e.kind === 'branch' ? accent : dim;
+    parts.push(`<path d="${fgXmlEsc(g.d)}" fill="none" stroke="${fgXmlEsc(stroke)}" stroke-width="1.8" marker-end="url(#arr)"/>`);
+    if (e.label) {
+      parts.push(`<text x="${g.labelX}" y="${g.labelY}" text-anchor="middle" fill="${fgXmlEsc(dim)}" font-family="sans-serif" font-size="11">${fgXmlEsc(e.label)}</text>`);
+    }
+  }
+  for (const node of flowView.graph.nodes || []) {
+    const pos = flowView.positions.get(node.id);
+    if (!pos) continue;
+    const stroke = node.change === 'added' ? '#22c55e'
+      : node.change === 'modified' ? '#f59e0b'
+      : node.change === 'removed' ? '#ef4444' : border;
+    parts.push(`<rect x="${pos.x}" y="${pos.y}" width="${pos.w}" height="${pos.h}" rx="10" fill="${fgXmlEsc(cardBg)}" stroke="${fgXmlEsc(stroke)}" stroke-width="1.5"/>`);
+    parts.push(`<text x="${pos.x + 16}" y="${pos.y + 26}" fill="${fgXmlEsc(fg)}" font-family="sans-serif" font-size="14" font-weight="600">${fgXmlEsc(node.title)}</text>`);
+    if (node.file) {
+      const loc = node.file + (node.startLine ? ':' + node.startLine : '');
+      parts.push(`<text x="${pos.x + 16}" y="${pos.y + 46}" fill="${fgXmlEsc(accent)}" font-family="monospace" font-size="11">${fgXmlEsc(loc)}</text>`);
+    }
+    if (node.summary) {
+      parts.push(`<text x="${pos.x + 16}" y="${pos.y + 66}" fill="${fgXmlEsc(dim)}" font-family="sans-serif" font-size="11">${fgXmlEsc(node.summary.slice(0, 74))}</text>`);
+    }
+  }
+  parts.push('</svg>');
+  return parts.join('\n');
 }

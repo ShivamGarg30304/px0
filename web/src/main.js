@@ -29,6 +29,10 @@ import { initPR } from './pr.js';
 import { initLineComment } from './linecomment.js';
 import { initUnpushed, refreshUnpushed } from './unpushed.js';
 import { initPRScope } from './prscope.js';
+import { initPRFilters, matchesPRFilter } from './prfilters.js';
+import { initCompare, syncCompareTopButton } from './compare.js';
+import { initAIReview, bootAIReviewUI } from './ai-review.js';
+import { initVerify } from './verify.js';
 import { initEditView } from './editview.js';
 import { initNewItem } from './newitem.js';
 import { initTips, startTipsAsync } from './tips.js';
@@ -67,6 +71,10 @@ initImageViewer();
 initLineComment();
 initUnpushed();
 initPRScope();
+initPRFilters();
+initCompare();
+initAIReview();
+initVerify();
 
 // Bootstrap application lifecycle
 (async function boot() {
@@ -101,6 +109,8 @@ initPRScope();
   syncGitPanelMeta();
   applyAgentMeta();
   initPR();
+  syncCompareTopButton();
+  bootAIReviewUI();
   document.title = S.meta.name + ' - px0';
   $('#root-name').textContent = S.meta.name;
   $('#root-name').title = S.meta.root;
@@ -147,7 +157,10 @@ initPRScope();
     if (changedTabIdx >= 0) {
       switchTab(changedTabIdx);
     } else if (S.meta.gitFiles && S.meta.gitFiles.length > 0) {
-      await openFile(S.meta.gitFiles[0]);
+      const first = S.meta.pr
+        ? (S.meta.gitFiles.find(p => matchesPRFilter(p)) || S.meta.gitFiles[0])
+        : S.meta.gitFiles[0];
+      await openFile(first);
     }
   };
 

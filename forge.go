@@ -286,6 +286,10 @@ type GitProvider interface {
 	// FetchFileContent reads a single file at ref (commit SHA or branch) directly
 	// from the forge API for API-first (-fast) review mode.
 	FetchFileContent(ctx context.Context, target PRTarget, token, ref, filePath string) ([]byte, error)
+
+	// CompareCommits returns the files changed between two commits/refs on the
+	// forge (used for "Changes since last review" in API-first -fast mode).
+	CompareCommits(ctx context.Context, target PRTarget, token, base, head string) ([]PRFileDiff, error)
 }
 
 var defaultProviders = []GitProvider{
@@ -732,6 +736,10 @@ func (g *GitHubProvider) FetchPRFiles(ctx context.Context, target PRTarget, toke
 
 func (g *GitHubProvider) FetchFileContent(ctx context.Context, target PRTarget, token, ref, filePath string) ([]byte, error) {
 	return fetchGitHubFileContent(ctx, target.Owner, target.Repo, token, ref, filePath)
+}
+
+func (g *GitHubProvider) CompareCommits(ctx context.Context, target PRTarget, token, base, head string) ([]PRFileDiff, error) {
+	return compareGitHubCommits(ctx, target.Owner, target.Repo, token, base, head)
 }
 
 // resolveGitHubToken looks for a token in order: the explicit px0 setting
@@ -1317,6 +1325,41 @@ func fetchGitHubFileContent(ctx context.Context, owner, repo, token, ref, filePa
 	return a.rawGet(ctx, p)
 }
 
+func compareGitHubCommits(ctx context.Context, owner, repo, token, base, head string) ([]PRFileDiff, error) {
+	var res struct {
+		Files []struct {
+			Filename         string `json:"filename"`
+			PreviousFilename string `json:"previous_filename"`
+			Status           string `json:"status"`
+			Additions        int    `json:"additions"`
+			Deletions        int    `json:"deletions"`
+			Patch            string `json:"patch"`
+		} `json:"files"`
+	}
+	p := fmt.Sprintf("/repos/%s/%s/compare/%s...%s", owner, repo, url.PathEscape(base), url.PathEscape(head))
+	if _, err := githubAPI(token).do(ctx, http.MethodGet, p, nil, &res); err != nil {
+		return nil, err
+	}
+	out := make([]PRFileDiff, 0, len(res.Files))
+	for _, f := range res.Files {
+		if f.Filename == "" {
+			continue
+		}
+		st := normalizePRStatus(f.Status)
+		patch := ensureUnifiedDiffHeaders(f.Filename, f.PreviousFilename, st, f.Patch)
+		out = append(out, PRFileDiff{
+			Path:      f.Filename,
+			OldPath:   f.PreviousFilename,
+			Status:    st,
+			Additions: f.Additions,
+			Deletions: f.Deletions,
+			Patch:     patch,
+			Binary:    f.Patch == "" && f.Additions == 0 && f.Deletions == 0,
+		})
+	}
+	return out, nil
+}
+
 // ---------------------------------------------------------------- GitLab
 
 // gitlabAPIBase is the API root for a host; a variable so tests can point it
@@ -1862,6 +1905,56 @@ func (g *GitLabProvider) FetchFileContent(ctx context.Context, t PRTarget, token
 		p += "?ref=" + url.QueryEscape(ref)
 	}
 	return a.rawGet(ctx, p)
+}
+
+func (g *GitLabProvider) CompareCommits(ctx context.Context, t PRTarget, token, base, head string) ([]PRFileDiff, error) {
+	var res struct {
+		Diffs []struct {
+			OldPath     string `json:"old_path"`
+			NewPath     string `json:"new_path"`
+			NewFile     bool   `json:"new_file"`
+			RenamedFile bool   `json:"renamed_file"`
+			DeletedFile bool   `json:"deleted_file"`
+			Diff        string `json:"diff"`
+		} `json:"diffs"`
+	}
+	p := fmt.Sprintf("/projects/%s/repository/compare?from=%s&to=%s", gitlabProject(t), url.QueryEscape(base), url.QueryEscape(head))
+	if _, err := gitlabAPI(t, token).do(ctx, http.MethodGet, p, nil, &res); err != nil {
+		return nil, err
+	}
+	out := make([]PRFileDiff, 0, len(res.Diffs))
+	for _, d := range res.Diffs {
+		path := d.NewPath
+		if path == "" {
+			path = d.OldPath
+		}
+		if path == "" {
+			continue
+		}
+		st := "M"
+		oldPath := ""
+		switch {
+		case d.NewFile:
+			st = "A"
+		case d.DeletedFile:
+			st = "D"
+		case d.RenamedFile:
+			st = "R"
+			oldPath = d.OldPath
+		}
+		patch := ensureUnifiedDiffHeaders(path, oldPath, st, d.Diff)
+		adds, dels := countPatchChanges(patch)
+		out = append(out, PRFileDiff{
+			Path:      path,
+			OldPath:   oldPath,
+			Status:    st,
+			Additions: adds,
+			Deletions: dels,
+			Patch:     patch,
+			Binary:    strings.TrimSpace(d.Diff) == "" || strings.Contains(d.Diff, "Binary files "),
+		})
+	}
+	return out, nil
 }
 
 // gitlabMergeState maps GitLab's detailed_merge_status (15.6+), or the older
@@ -2451,6 +2544,41 @@ func (g *GiteaProvider) FetchFileContent(ctx context.Context, t PRTarget, token,
 	return a.rawGet(ctx, p)
 }
 
+func (g *GiteaProvider) CompareCommits(ctx context.Context, t PRTarget, token, base, head string) ([]PRFileDiff, error) {
+	var res struct {
+		Files []struct {
+			Filename         string `json:"filename"`
+			PreviousFilename string `json:"previous_filename"`
+			Status           string `json:"status"`
+			Additions        int    `json:"additions"`
+			Deletions        int    `json:"deletions"`
+			Patch            string `json:"patch"`
+		} `json:"files"`
+	}
+	p := fmt.Sprintf("/repos/%s/%s/compare/%s...%s", url.PathEscape(t.Owner), url.PathEscape(t.Repo), url.PathEscape(base), url.PathEscape(head))
+	if _, err := giteaAPI(t, token).do(ctx, http.MethodGet, p, nil, &res); err != nil {
+		return nil, err
+	}
+	out := make([]PRFileDiff, 0, len(res.Files))
+	for _, f := range res.Files {
+		if f.Filename == "" {
+			continue
+		}
+		st := normalizePRStatus(f.Status)
+		patch := ensureUnifiedDiffHeaders(f.Filename, f.PreviousFilename, st, f.Patch)
+		out = append(out, PRFileDiff{
+			Path:      f.Filename,
+			OldPath:   f.PreviousFilename,
+			Status:    st,
+			Additions: f.Additions,
+			Deletions: f.Deletions,
+			Patch:     patch,
+			Binary:    f.Patch == "" && f.Additions == 0 && f.Deletions == 0,
+		})
+	}
+	return out, nil
+}
+
 func giteaMergeState(pr giteaPR) (string, string) {
 	switch {
 	case pr.Merged:
@@ -3012,6 +3140,19 @@ func (b *BitbucketProvider) FetchFileContent(ctx context.Context, t PRTarget, to
 	}
 	p := fmt.Sprintf("/repositories/%s/%s/src/%s/%s", url.PathEscape(t.Owner), url.PathEscape(t.Repo), url.PathEscape(ref), escapePathSegments(filePath))
 	return a.rawGet(ctx, p)
+}
+
+func (b *BitbucketProvider) CompareCommits(ctx context.Context, t PRTarget, token, base, head string) ([]PRFileDiff, error) {
+	a := bitbucketAPI(token)
+	a.accept = "text/plain"
+	// Bitbucket diff spec uses destination..source (head..base shows changes in head since base).
+	spec := url.PathEscape(head + ".." + base)
+	p := fmt.Sprintf("/repositories/%s/%s/diff/%s", url.PathEscape(t.Owner), url.PathEscape(t.Repo), spec)
+	raw, err := a.rawGet(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	return parseUnifiedDiffFiles(string(raw)), nil
 }
 
 // bitbucketStrategies maps px0's merge methods onto Bitbucket's strategies,

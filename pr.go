@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -61,6 +64,12 @@ type prSession struct {
 	fastFiles  map[string]PRFileDiff // slash path -> API file diff (fast mode only)
 	fastOrder  []PRFileDiff
 	fastCache  map[string][]byte // "ref\x00path" -> raw file content (fast mode only)
+
+	viewedFiles      map[string]string     // slash path -> blob/patch hash when marked viewed
+	lastReviewedSHA  string                // PR head SHA as of last review/mark-reviewed
+	incrementalBase  string                // cached incremental compare base
+	incrementalHead  string                // cached incremental compare head
+	incrementalFiles map[string]PRFileDiff // cached incremental patches (fast mode)
 
 	comments []prComment
 	nextID   int64
@@ -918,7 +927,269 @@ func (p *prSession) metaMap(files map[string]string) map[string]any {
 		"fastMode":        p.fastMode,
 		"sparseMode":      p.sparseMode,
 		"localRepo":       p.srcRepo,
+		"viewedFiles":     copyStringMap(p.viewedFiles),
+		"fileHashes":      p.computeFileHashesLocked(files),
+		"lastReviewedSHA": p.lastReviewedSHA,
+		"assetPatterns":   prAssetPatternString(),
+		"defaultFilter":   prDefaultFileFilter(),
 	}
+}
+
+func copyStringMap(src map[string]string) map[string]string {
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+const defaultAssetPatternsCSV = "*.png, *.jpg, *.jpeg, *.webp, *.gif, *.svg, *.psd, *.tga, *.dds, *.fbx, *.obj, *.glb, *.gltf, *.blend, *.wav, *.mp3, *.ogg, *.mp4, *.unity, *.prefab, *.asset, *.mat, *.meta, *.uasset, *.umap, *.ttf, *.woff2, *.lock, package-lock.json, yarn.lock, pnpm-lock.yaml, go.sum, *.min.js, *.min.css"
+
+func prAssetPatternString() string {
+	if cfg := settings.Read(); cfg.PRAssetPatterns != nil && strings.TrimSpace(*cfg.PRAssetPatterns) != "" {
+		return strings.TrimSpace(*cfg.PRAssetPatterns)
+	}
+	return defaultAssetPatternsCSV
+}
+
+func prDefaultFileFilter() string {
+	if cfg := settings.Read(); cfg.PRDefaultFileFilter != nil {
+		switch strings.ToLower(strings.TrimSpace(*cfg.PRDefaultFileFilter)) {
+		case "code", "assets", "tests", "all":
+			return strings.ToLower(strings.TrimSpace(*cfg.PRDefaultFileFilter))
+		}
+	}
+	return "all"
+}
+
+func parseAssetPatterns(csv string) []string {
+	if strings.TrimSpace(csv) == "" {
+		csv = defaultAssetPatternsCSV
+	}
+	parts := strings.Split(csv, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// isAssetPath reports whether rel matches any configured asset glob pattern
+// (matching either basename or full slash path, case-insensitively).
+func isAssetPath(rel string, patterns []string) bool {
+	if len(patterns) == 0 {
+		patterns = parseAssetPatterns(prAssetPatternString())
+	}
+	lower := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "/"))
+	base := path.Base(lower)
+	for _, pat := range patterns {
+		if strings.Contains(pat, "/") {
+			if ok, _ := path.Match(pat, lower); ok {
+				return true
+			}
+			trimmed := strings.TrimPrefix(pat, "**/")
+			if trimmed != pat {
+				if ok, _ := path.Match(trimmed, lower); ok {
+					return true
+				}
+				if ok, _ := path.Match(trimmed, base); ok {
+					return true
+				}
+			}
+		} else if ok, _ := path.Match(pat, base); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyPRPath classifies a PR file into "assets", "tests", or "code".
+func classifyPRPath(rel string, patterns []string) string {
+	if isAssetPath(rel, patterns) {
+		return "assets"
+	}
+	if isTestFile(rel) {
+		return "tests"
+	}
+	return "code"
+}
+
+func patchHash(status, patch string) string {
+	h := sha256.Sum256([]byte(status + "\x00" + patch))
+	return hex.EncodeToString(h[:8])
+}
+
+// computeFileHashesLocked computes a content/patch fingerprint for each PR
+// file so viewed-file checkmarks survive reloads and automatically reset when
+// a file changes on Pull. Caller holds p.mu.
+func (p *prSession) computeFileHashesLocked(files map[string]string) map[string]string {
+	out := make(map[string]string, len(files))
+	if p.fastMode {
+		for rel, fd := range p.fastFiles {
+			out[rel] = patchHash(fd.Status, fd.Patch)
+		}
+		return out
+	}
+	blobs := gitFileBlobHashes(p.worktree, "HEAD")
+	for rel, st := range files {
+		if h, ok := blobs[rel]; ok && h != "" {
+			out[rel] = h
+		} else {
+			out[rel] = st + ":" + p.meta.HeadSHA
+		}
+	}
+	return out
+}
+
+func (p *prSession) IncrementalDiff(base, head, rel string) (PRFileDiff, bool) {
+	if p == nil {
+		return PRFileDiff{}, false
+	}
+	rel = strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "/")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.incrementalBase == base && p.incrementalHead == head && p.incrementalFiles != nil {
+		d, ok := p.incrementalFiles[rel]
+		return d, ok
+	}
+	return PRFileDiff{}, false
+}
+
+// handlePRViewed toggles a file's viewed state in the PR review session and
+// persists it (keyed by current file hash) in the PR session file.
+func (s *Server) handlePRViewed(w http.ResponseWriter, r *http.Request) {
+	if !s.prOrFail(w) || !localPost(w, r) {
+		return
+	}
+	var body struct {
+		Path   string `json:"path"`
+		Viewed bool   `json:"viewed"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil || strings.TrimSpace(body.Path) == "" {
+		fail(w, http.StatusBadRequest, "path is required")
+		return
+	}
+	rel := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(body.Path), "\\", "/"), "/")
+	p := s.pr
+	files := s.ix.PRFiles()
+	p.mu.Lock()
+	hashes := p.computeFileHashesLocked(files)
+	if p.viewedFiles == nil {
+		p.viewedFiles = map[string]string{}
+	}
+	if body.Viewed {
+		h := hashes[rel]
+		if h == "" {
+			h = p.meta.HeadSHA
+		}
+		p.viewedFiles[rel] = h
+	} else {
+		delete(p.viewedFiles, rel)
+	}
+	snap := copyStringMap(p.viewedFiles)
+	if s.session != nil {
+		s.session.Update(func(ws *WorkspaceSession) { ws.ViewedFiles = copyStringMap(snap) })
+	}
+	p.mu.Unlock()
+	writeJSON(w, map[string]any{"ok": true, "viewedFiles": snap, "fileHashes": hashes})
+}
+
+// handlePRMarkReviewed records the PR head commit up to which the reviewer has
+// reviewed, enabling "Changes since last review" incremental diffs on later pushes.
+func (s *Server) handlePRMarkReviewed(w http.ResponseWriter, r *http.Request) {
+	if !s.prOrFail(w) || !localPost(w, r) {
+		return
+	}
+	var body struct {
+		SHA string `json:"sha"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&body)
+	p := s.pr
+	p.mu.Lock()
+	sha := strings.TrimSpace(body.SHA)
+	if sha == "" {
+		sha = p.meta.HeadSHA
+	}
+	p.lastReviewedSHA = sha
+	if s.session != nil {
+		s.session.Update(func(ws *WorkspaceSession) { ws.LastReviewedSHA = sha })
+	}
+	p.mu.Unlock()
+	writeJSON(w, map[string]any{"ok": true, "lastReviewedSHA": sha})
+}
+
+// handlePRIncremental returns files changed between base (usually lastReviewedSHA)
+// and head (usually prHeadSHA) in either local worktree or API-first fast mode.
+func (s *Server) handlePRIncremental(w http.ResponseWriter, r *http.Request) {
+	if !s.prOrFail(w) {
+		return
+	}
+	p := s.pr
+	p.mu.Lock()
+	base := strings.TrimSpace(r.URL.Query().Get("base"))
+	if base == "" {
+		base = p.lastReviewedSHA
+	}
+	head := strings.TrimSpace(r.URL.Query().Get("head"))
+	if head == "" {
+		head = p.meta.HeadSHA
+	}
+	fast := p.fastMode
+	provider, target, token := p.provider, p.target, p.token
+	worktree := p.worktree
+	p.mu.Unlock()
+
+	if base == "" || head == "" {
+		fail(w, http.StatusBadRequest, "base and head are required")
+		return
+	}
+	if base == head {
+		writeJSON(w, map[string]any{"base": base, "head": head, "files": []PRFileDiff{}})
+		return
+	}
+	if fast {
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		diffs, err := provider.CompareCommits(ctx, target, token, base, head)
+		if err != nil {
+			fail(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		m := make(map[string]PRFileDiff, len(diffs))
+		for _, d := range diffs {
+			m[d.Path] = d
+		}
+		p.mu.Lock()
+		p.incrementalBase = base
+		p.incrementalHead = head
+		p.incrementalFiles = m
+		p.mu.Unlock()
+		if diffs == nil {
+			diffs = []PRFileDiff{}
+		}
+		writeJSON(w, map[string]any{"base": base, "head": head, "files": diffs})
+		return
+	}
+	if !validGitRef(base) || !validGitRef(head) {
+		fail(w, http.StatusBadRequest, "invalid git ref")
+		return
+	}
+	cfiles := gitCompareFiles(worktree, base, head)
+	out := make([]PRFileDiff, 0, len(cfiles))
+	for _, f := range cfiles {
+		out = append(out, PRFileDiff{
+			Path:      f.Path,
+			OldPath:   f.From,
+			Status:    f.Status,
+			Additions: f.Add,
+			Deletions: f.Del,
+			Binary:    f.Binary,
+		})
+	}
+	writeJSON(w, map[string]any{"base": base, "head": head, "files": out})
 }
 
 // UpgradeToLocal converts an API-first (-fast) PR session into a real local
@@ -1355,11 +1626,19 @@ func (s *Server) handlePRSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	p.mu.Lock()
 	p.comments = nil
+	if headSHA != "" {
+		p.lastReviewedSHA = headSHA
+	}
 	if s.session != nil {
-		s.session.Update(func(ws *WorkspaceSession) { ws.Drafts = nil })
+		s.session.Update(func(ws *WorkspaceSession) {
+			ws.Drafts = nil
+			if headSHA != "" {
+				ws.LastReviewedSHA = headSHA
+			}
+		})
 	}
 	p.mu.Unlock()
-	writeJSON(w, map[string]any{"ok": true})
+	writeJSON(w, map[string]any{"ok": true, "lastReviewedSHA": headSHA})
 }
 
 // prMergeMessage is a commit title and body, as prefilled in the merge dialog.

@@ -1278,6 +1278,147 @@ func gitRangeFiles(root, from, to string) []CommitFile {
 	return files
 }
 
+// validGitRef validates a user-supplied git ref (commit SHA, branch, tag,
+// HEAD~N, origin/main) while rejecting leading flags, whitespace, and control
+// characters so it can safely be passed to git subcommands.
+func validGitRef(ref string) bool {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || len(ref) > 200 || strings.HasPrefix(ref, "-") || strings.Contains(ref, "..") {
+		return false
+	}
+	for _, r := range ref {
+		if r <= 0x20 || r == 0x7f || r == ':' || r == '\\' || r == '*' || r == '?' || r == '[' {
+			return false
+		}
+	}
+	return true
+}
+
+// gitCompareRefs lists branches and tags available in root for the commit
+// compare picker.
+func gitCompareRefs(root string) (branches []string, tags []string) {
+	info := gitProbe(root)
+	if !info.ok {
+		return []string{}, []string{}
+	}
+	if out, err := gitCmdFor(info, root, "for-each-ref", "--sort=-committerdate", "--count=30", "--format=%(refname:short)", "refs/heads", "refs/remotes").Output(); err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" && !strings.HasSuffix(line, "/HEAD") {
+				branches = append(branches, line)
+			}
+		}
+	}
+	if out, err := gitCmdFor(info, root, "tag", "--sort=-creatordate").Output(); err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" {
+				tags = append(tags, line)
+				if len(tags) >= 20 {
+					break
+				}
+			}
+		}
+	}
+	if branches == nil {
+		branches = []string{}
+	}
+	if tags == nil {
+		tags = []string{}
+	}
+	return branches, tags
+}
+
+// gitCompareFiles lists the files changed between two refs (base..head) along
+// with per-file addition/deletion line counts from --numstat.
+func gitCompareFiles(root, base, head string) []CommitFile {
+	info := gitProbe(root)
+	if !info.ok || !validGitRef(base) || !validGitRef(head) {
+		return nil
+	}
+	files := gitRangeFiles(root, base, head)
+	if len(files) == 0 {
+		return files
+	}
+	out, err := gitCmdFor(info, root, "diff", "--numstat", "-z", base, head).Output()
+	if err != nil {
+		return files
+	}
+	key := repoRelKey(info, root)
+	stats := map[string]numstat{}
+	fields := strings.Split(string(out), "\x00")
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		if f == "" {
+			continue
+		}
+		parts := strings.SplitN(f, "\t", 3)
+		if len(parts) < 3 {
+			continue
+		}
+		var ns numstat
+		if parts[0] == "-" || parts[1] == "-" {
+			ns.binary = true
+		} else {
+			ns.add, _ = strconv.Atoi(parts[0])
+			ns.del, _ = strconv.Atoi(parts[1])
+		}
+		p := parts[2]
+		if p == "" {
+			if i+2 >= len(fields) {
+				break
+			}
+			p = fields[i+2]
+			i += 2
+		}
+		if k, ok := key(p); ok {
+			stats[k] = ns
+		}
+	}
+	for i := range files {
+		if ns, ok := stats[files[i].Path]; ok {
+			files[i].Add = ns.add
+			files[i].Del = ns.del
+			files[i].Binary = ns.binary
+		}
+	}
+	return files
+}
+
+// gitFileBlobHashes returns each tracked file's git blob object ID at ref
+// (e.g. "HEAD") in a single `git ls-tree` invocation, keyed by workspace-relative
+// slash path. Used to preserve PR "Viewed" checkboxes across pulls unless a
+// file's content actually changed.
+func gitFileBlobHashes(root, ref string) map[string]string {
+	info := gitProbe(root)
+	if !info.ok || !validGitRef(ref) {
+		return nil
+	}
+	out, err := gitCmdFor(info, root, "ls-tree", "-r", "-z", ref).Output()
+	if err != nil {
+		return nil
+	}
+	key := repoRelKey(info, root)
+	hashes := make(map[string]string)
+	for _, entry := range strings.Split(string(out), "\x00") {
+		if entry == "" {
+			continue
+		}
+		meta, p, ok := strings.Cut(entry, "\t")
+		if !ok || p == "" {
+			continue
+		}
+		parts := strings.Fields(meta)
+		if len(parts) < 3 {
+			continue
+		}
+		if rel, ok := key(p); ok {
+			hashes[rel] = parts[2]
+		}
+	}
+	return hashes
+}
+
 type numstat struct {
 	add, del int
 	binary   bool

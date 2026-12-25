@@ -42,6 +42,10 @@ type Settings struct {
 	GitCommitMessageInstruction *string  `json:"git.commitMessageInstruction,omitempty"`
 	GitLFSSmudge                *bool    `json:"git.lfsSmudge,omitempty"`
 	PRSparseCheckout            *bool    `json:"pr.sparseCheckout,omitempty"`
+	PRAssetPatterns             *string  `json:"pr.assetPatterns,omitempty"`
+	PRDefaultFileFilter         *string  `json:"pr.defaultFileFilter,omitempty"`
+	VerifyCommand               *string  `json:"verify.command,omitempty"`
+	VerifyAutoRun               *bool    `json:"verify.autoRun,omitempty"`
 	ServerBasePath              *string  `json:"server.basePath,omitempty"`
 	ExplorerAutoReveal          *bool    `json:"explorer.autoReveal,omitempty"`
 	TipsEnabled                 *bool    `json:"tips.enabled,omitempty"`
@@ -324,6 +328,39 @@ var Schema = []SchemaItem{
 		Title:       "Sparse PR Checkout",
 		Description: "Materialize only PR-touched directories in temporary PR worktrees instead of checking out every file in huge repositories.",
 		Category:    "Git & Diff",
+		Type:        "boolean",
+		Default:     false,
+	},
+	{
+		Key:         "pr.assetPatterns",
+		Title:       "PR Asset File Patterns",
+		Description: "Comma-separated glob patterns classified as Assets in PR file filters and excluded when reviewing Code only.",
+		Category:    "Git & Diff",
+		Type:        "string",
+		Default:     "*.png, *.jpg, *.jpeg, *.webp, *.gif, *.svg, *.psd, *.tga, *.dds, *.fbx, *.obj, *.glb, *.gltf, *.blend, *.wav, *.mp3, *.ogg, *.mp4, *.unity, *.prefab, *.asset, *.mat, *.meta, *.uasset, *.umap, *.ttf, *.woff2, *.lock, package-lock.json, yarn.lock, pnpm-lock.yaml, go.sum, *.min.js, *.min.css",
+	},
+	{
+		Key:         "pr.defaultFileFilter",
+		Title:       "Default PR File Filter",
+		Description: "Default file category filter when opening a pull request (all, code, assets, or tests).",
+		Category:    "Git & Diff",
+		Type:        "select",
+		Default:     "all",
+		Options:     []string{"all", "code", "assets", "tests"},
+	},
+	{
+		Key:         "verify.command",
+		Title:       "Verify Command",
+		Description: "Approved test or build command run by the PR Verify button (e.g. go test ./... or npm test). Never auto-run until configured.",
+		Category:    "Agent / AI",
+		Type:        "string",
+		Default:     "",
+	},
+	{
+		Key:         "verify.autoRun",
+		Title:       "Auto-Verify After AI Fix / Pull",
+		Description: "Automatically run the configured verify command after Batch Apply or Pull finishes.",
+		Category:    "Agent / AI",
 		Type:        "boolean",
 		Default:     false,
 	},
