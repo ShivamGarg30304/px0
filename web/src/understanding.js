@@ -2,19 +2,22 @@
 // Thread-based Code Understanding workspace:
 // Ask a question -> AI traces the codebase -> interactive left-to-right flow diagram
 // with syntax-highlighted pseudocode directly beneath each box.
-import { $, esc, api, apiPost, apiPostJson } from './state.js';
+import { $, esc, S, api, apiPost, apiPostJson } from './state.js';
 import { thrMd } from './thread.js';
 import { onStream, watchThread, setStreamTopic } from './stream.js';
 import { showToast, copyToClipboard } from './ui.js';
 import { registerAgentPicker } from './agent.js';
-import { FlowGraphView, extractFlowGraph } from './flowgraph.js';
+import { FlowGraphView, extractFlowGraph, exportFlowAsMermaid, exportFlowAsMarkdown, exportFlowAsSVG } from './flowgraph.js';
+import { getActivePRFilter } from './prfilters.js';
 
 let cuThreads = [];          // saved kind="understanding" thread summaries
 let cuActive = null;         // { id, t, release }
 let cuFlowView = null;       // FlowGraphView instance
+let cuLatestGraph = null;    // latest rendered graph for exports
 let cuLastGraphSig = '';     // signature of last rendered flow JSON
 let cuRailCollapsed = false;
-let cuPendingTarget = null;  // queued from right-click "Understand" in Code mode
+let cuPendingTarget = null;  // queued from right-click / Alt+P "Understand" in Code mode
+let cuPendingAnchor = null;  // anchor displayed in the Ask box until submitted/cleared
 let cuCompact = false;
 
 let cuHooks = {
@@ -48,8 +51,12 @@ export function initCodeUnderstanding() {
 
   const newBtn = $('#cu-new-thread');
   if (newBtn) {
-    newBtn.onclick = () => showAskPrompt({ focus: true });
+    newBtn.onclick = () => {
+      cuSetAnchor(null);
+      showAskPrompt({ focus: true });
+    };
   }
+  $('#cu-anchor-clear')?.addEventListener('click', () => cuSetAnchor(null));
 
   const askForm = $('#cu-ask-form');
   const askHarness = $('#cu-ask-harness');
@@ -92,6 +99,29 @@ export function initCodeUnderstanding() {
   $('#cu-zoom-in')?.addEventListener('click', () => cuFlowView?.zoomBy(1.2));
   $('#cu-zoom-out')?.addEventListener('click', () => cuFlowView?.zoomBy(1 / 1.2));
   $('#cu-zoom-fit')?.addEventListener('click', () => cuFlowView?.fit());
+  $('#cu-export-md')?.addEventListener('click', () => {
+    if (!cuLatestGraph) return;
+    copyToClipboard(exportFlowAsMarkdown(cuLatestGraph), 'Copied Markdown flow');
+  });
+  $('#cu-export-mermaid')?.addEventListener('click', () => {
+    if (!cuLatestGraph) return;
+    copyToClipboard(exportFlowAsMermaid(cuLatestGraph), 'Copied Mermaid diagram');
+  });
+  $('#cu-export-svg')?.addEventListener('click', () => {
+    if (!cuFlowView || !cuLatestGraph) return;
+    const svg = exportFlowAsSVG(cuFlowView);
+    if (!svg) return;
+    const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (cuLatestGraph.title || 'flow').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '.svg';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast('✓', 'Downloaded SVG diagram');
+  });
   const compactBtn = $('#cu-toggle-compact');
   if (compactBtn) {
     compactBtn.onclick = () => {
@@ -205,18 +235,54 @@ function syncRailVisibility() {
   if (rail) rail.classList.toggle('collapsed', cuRailCollapsed);
 }
 
+function cuSetAnchor(tgt) {
+  cuPendingAnchor = tgt || null;
+  const pill = $('#cu-anchor-pill');
+  const txt = $('#cu-anchor-text');
+  if (!pill) return;
+  if (!tgt?.path) {
+    pill.hidden = true;
+    return;
+  }
+  const loc = tgt.startLine > 0 && tgt.endLine >= tgt.startLine
+    ? `${tgt.path}:L${tgt.startLine}-L${tgt.endLine}`
+    : tgt.path;
+  if (txt) txt.textContent = 'Anchored to ' + loc;
+  pill.hidden = false;
+}
+
+function cuSyncPRDiffToggle() {
+  const wrap = $('#cu-prdiff-wrap');
+  const cb = $('#cu-prdiff');
+  if (!wrap) return;
+  const available = !!(S.meta?.pr || S.meta?.gitChanges > 0);
+  wrap.hidden = !available;
+  if (cb && S.meta?.pr && cb.dataset.init !== '1') {
+    cb.checked = true;
+    cb.dataset.init = '1';
+  }
+}
+
 export async function loadCodeUnderstanding() {
   syncRailVisibility();
+  cuSyncPRDiffToggle();
   await refreshThreadList();
 
   if (cuPendingTarget) {
+    // Pause on the Ask box with prefilled question & anchor so the user can
+    // pick harness/model or tweak the question before tracing.
     const tgt = cuPendingTarget;
     cuPendingTarget = null;
     const loc = tgt.startLine > 0 && tgt.endLine >= tgt.startLine
       ? `${tgt.path}:L${tgt.startLine}-L${tgt.endLine}`
       : tgt.path;
-    const question = `Explain how ${loc} works end-to-end`;
-    await startUnderstandingQuestion(question, tgt);
+    cuSetAnchor(tgt);
+    showAskPrompt({ focus: true });
+    const input = $('#cu-ask-input');
+    if (input) {
+      input.value = `Explain how ${loc} works end-to-end`;
+      setTimeout(() => { input.focus(); input.select(); }, 25);
+    }
     return;
   }
 
@@ -263,6 +329,7 @@ function showAskPrompt({ focus = false } = {}) {
   if (stageWrap) stageWrap.hidden = true;
   if (followupEl) followupEl.hidden = true;
   if (proseEl) proseEl.hidden = true;
+  cuSyncPRDiffToggle();
 
   setHeaderTitle('Ask a question', '');
   setStatusBadge('', '');
@@ -281,7 +348,9 @@ async function submitAsk() {
   const q = input.value.trim();
   if (!q) return;
   input.value = '';
-  await startUnderstandingQuestion(q, null);
+  const anchor = cuPendingAnchor;
+  cuSetAnchor(null);
+  await startUnderstandingQuestion(q, anchor);
 }
 
 async function startUnderstandingQuestion(question, anchor) {
@@ -311,7 +380,11 @@ async function startUnderstandingQuestion(question, anchor) {
   setStatusBadge('Tracing…', 'loading');
 
   try {
-    const payload = { question };
+    const payload = {
+      question,
+      prDiff: !!($('#cu-prdiff-wrap') && !$('#cu-prdiff-wrap').hidden && $('#cu-prdiff')?.checked),
+      excludeAssets: getActivePRFilter() !== 'assets',
+    };
     if (anchor?.path) {
       payload.path = anchor.path;
       payload.startLine = anchor.startLine || 0;
@@ -424,6 +497,7 @@ function renderActiveThread(t) {
   }
 
   if (latestGraph) {
+    cuLatestGraph = latestGraph;
     if (tracingEl) tracingEl.hidden = true;
     if (vpEl) vpEl.hidden = false;
     if (toolbarEl) toolbarEl.hidden = false;

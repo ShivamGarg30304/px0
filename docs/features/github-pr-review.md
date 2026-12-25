@@ -130,7 +130,19 @@ When hovering over code lines or diff lines:
   - **Start Thread**: Opens a conversation with the agent about the line.
 - Alternatively, select any range of lines and press **`Alt+R`** (or click **Comment** on the selection bar) to open the review comment composer.
 
-### 4. Batch Applying Comments Locally (`⚡ Batch Apply`)
+### 4. File Category Filters, Viewed Progress & Incremental Diff
+- **Category filter pills (`All`, `Code`, `Tests`, `Assets`)**: Hide binary/media/Unity/Unreal/lockfile noise from the PR tree, file stepping, and AI review prompts. Customize glob patterns in Settings (`pr.assetPatterns`, `pr.defaultFileFilter`).
+- **Persisted viewed-file tracking**: Click the checkbox next to any PR file or press **`Alt+V`** to mark a file viewed. Progress (`5 / 12 viewed`) persists per PR across restarts and automatically resets a file to unviewed if its hash changes after **Pull**. Press **`Alt+N`** (or click **Next unviewed**) to jump to the next unviewed file.
+- **Changes since last review**: Submitting a review or clicking **Mark reviewed** saves the reviewed PR head SHA. When new commits arrive, toggle **Since last review** in the PR bar to diff only `lastReviewedSHA..headSHA` across all 4 forges.
+- **Commit-to-commit compare**: Click **Compare** in the Git panel (or `Git: Compare Commits…` in the Command Palette, or `↔` on any recent commit) to compare any two refs/SHAs side-by-side.
+
+### 5. AI Quick-Ask, Insertable Draft Suggestions & Hands-Free Verify
+- **Quick-Ask selection popover (`Alt+Q`)**: Select lines in any diff or file and press `Alt+Q` to run presets (**Why is this here?**, **Check edge cases**, **Suggest fix**, **Suggest PR comments**) or type a custom question with inline harness/model pickers.
+- **Suggest PR comments → 1-click Insert**: Run **Review with AI** from the PR bar or **Suggest PR comments** from `Alt+Q`. Structured findings appear in the **AI Review** right-inspector tab with editable comment text, severity tags, clickable `file:line` jumps, **Insert as draft** (or **Insert all**), and **Fix locally**.
+- **PR-aware Code Understanding (`Alt+P`)**: Pressing `Alt+P` pre-fills the Code Understanding prompt so you can choose a harness/model or edit the question first. With **PR Diff** enabled, flow nodes highlight `added`/`modified`/`removed` steps and can be exported via **Copy MD**, **Mermaid**, or **SVG**.
+- **Hands-free Verify Loop**: Click **Verify** in the PR bar to pick a detected test/build command (`go test ./...`, `npm test`, `cargo test`, `pytest`, `make test`) or enter a custom one. Nothing ever runs automatically without approval; once enabled, **Auto-run** re-verifies after **Batch Apply** or **Pull**, and failing runs offer **Fix failing test with AI**.
+
+### 6. Batch Applying Comments Locally (`⚡ Batch Apply`)
 Drafted review comments appear in the PR top bar and inline across files:
 - **⚡ Batch Apply** applies all drafted review comments across the whole pull request in one go, using your configured coding agent harness. The agent reads your comments as instructions and changes the code directly in the PR worktree.
 - Comments stay drafts until they are batch-applied or submitted. Drafts are saved outside the repository, per pull request, so reopening the same PR, with `px0 <pr-url>` or from the [workbench](workbench.md), brings them back.
@@ -226,6 +238,8 @@ Implementation details are in [the internals guide](../internals/github-pr-revie
 | Shortcut / Control | Context | Action |
 | :--- | :--- | :--- |
 | `Alt+R` | Selection in editor or diff view | Open review comment composer |
+| `Alt+Q` | Selection in editor or diff view | Open Quick-Ask AI popover (presets, custom question, suggest PR comments) |
+| `Alt+V` / `Alt+N` | PR review mode | Toggle current file viewed / jump to next unviewed file |
 | Line Hover (`✏`) | Hovering on editor line number | Choose between a review comment, an inline agent edit, or a thread |
 | `Cmd/Ctrl+D` | Active tab | Toggle side-by-side / unified diff against merge-base |
 | Command Palette (`Cmd/Ctrl+K`) | Command Palette → **Git: Open Pull Request…** | Launch a new PR review tab |

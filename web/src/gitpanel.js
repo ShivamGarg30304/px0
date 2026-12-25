@@ -16,6 +16,8 @@ import { on, emit } from './bus.js';
 import { commitFileRows, COMMIT_FILES_PAGE, loadCommitFiles, cachedCommitFiles } from './commitfiles.js';
 import { handleGitStatus, triggerRefresh } from './gitstream.js';
 import { registerAgentPicker } from './agent.js';
+import { maybeAutoVerify } from './verify.js';
+import { openCompareDialog } from './compare.js';
 
 const panel = () => $('#git-panel');
 
@@ -325,6 +327,7 @@ async function doPull() {
       flashActionSuccess(btn, 'Pulled');
     }
     await afterHistoryChange();
+    maybeAutoVerify('Pull');
   } catch (e) {
     if (btn) btn.textContent = prevText;
     // A refused fast-forward is a decision, not a dead end: offer to have the
@@ -894,6 +897,7 @@ function renderRecentCommits(commits, max = 5) {
         <svg class="git-commit-caret" viewBox="0 0 10 10" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 2L6.5 5L3.5 8"/></svg>
         <svg class="git-commit-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="8" cy="8" r="2.8"/><line x1="8" y1="1" x2="8" y2="5.2"/><line x1="8" y1="10.8" x2="8" y2="15"/></svg>
         <span class="git-commit-msg-text">${esc(c.subject || '(no message)')}</span>
+        <button type="button" class="git-commit-cmp" data-cmp-sha="${esc(c.full)}" tabindex="-1" title="Compare this commit against HEAD">↔</button>
         <button type="button" class="git-commit-sha" tabindex="-1" title="Copy SHA">${esc(c.hash)}</button>
       </div>
       <div class="git-commit-files" hidden></div>
@@ -1001,6 +1005,12 @@ function initCommitList() {
   const list = $('#git-commits-list');
   if (!list) return;
   list.addEventListener('click', e => {
+    const cmp = e.target.closest('.git-commit-cmp');
+    if (cmp) {
+      e.stopPropagation();
+      openCompareDialog(cmp.dataset.cmpSha, 'HEAD');
+      return;
+    }
     const sha = e.target.closest('.git-commit-sha');
     if (sha) {
       e.stopPropagation();

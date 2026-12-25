@@ -5425,3 +5425,438 @@ body.in-understanding-mode .understanding-view {
     animation: none;
   }
 }
+
+
+/* ---------- PR File Category Filter Pills (web/src/prfilters.js) ---------- */
+.pr-file-filters {
+  display: flex;
+  gap: 3px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg2);
+  flex: none;
+}
+.pr-file-filters[hidden] { display: none; }
+.pr-file-filters button {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 4px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim);
+  font: 500 11px/1.3 var(--ui);
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.pr-file-filters button:hover {
+  background: var(--bg3);
+  color: var(--fg);
+}
+.pr-file-filters button.active {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg3));
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  color: var(--fg);
+  font-weight: 600;
+}
+.pr-file-filters .prf-n {
+  font: 500 10px/1 var(--mono);
+  color: var(--dim);
+}
+#tree.pr-cat-filtered .prf-hidden { display: none !important; }
+
+/* ---------- PR Viewed-File Checkbox & Progress Counter ---------- */
+.pr-viewed-cb {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-left: 4px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--gi);
+  font: 700 10px/1 var(--ui);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.45;
+  padding: 0;
+}
+.tr.file:hover .pr-viewed-cb,
+.pr-viewed-cb.checked { opacity: 1; }
+.pr-viewed-cb.checked {
+  border-color: var(--gi);
+  background: color-mix(in srgb, var(--gi) 16%, transparent);
+}
+.tr.file.file-viewed .nm {
+  opacity: 0.58;
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--dim) 50%, transparent);
+}
+.pr-viewed-progress {
+  font: 600 11px/1.2 var(--mono);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg3);
+  border: 1px solid var(--line);
+  color: var(--dim);
+  white-space: nowrap;
+}
+.pr-viewed-progress.all-done {
+  color: var(--gi);
+  border-color: color-mix(in srgb, var(--gi) 45%, var(--line));
+}
+.pr-btn-subtle.active {
+  background: color-mix(in srgb, var(--accent) 22%, var(--bg3));
+  border-color: var(--accent);
+  color: var(--fg);
+}
+.pr-btn-ai-review {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
+  color: var(--accent-fg);
+}
+
+/* ---------- Commit-to-Commit Compare Box (web/src/compare.js) ---------- */
+.git-compare-btn {
+  font: 500 11px/1.2 var(--ui);
+  padding: 2px 6px;
+  margin-right: 4px;
+}
+.git-compare-box {
+  margin: 6px 0 8px;
+  padding: 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg2);
+}
+.git-compare-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.git-compare-title {
+  font: 600 11px/1.2 var(--ui);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--dim);
+}
+.git-compare-inputs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.git-compare-inputs input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  font: 11px/1.3 var(--mono);
+}
+.git-compare-dots {
+  color: var(--dim);
+  font: 600 11px var(--mono);
+}
+.git-compare-status {
+  margin-top: 5px;
+  font: 11px/1.3 var(--mono);
+  color: var(--dim);
+}
+.git-compare-files {
+  margin-top: 5px;
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.git-compare-empty {
+  font: 11px/1.4 var(--ui);
+  color: var(--dim);
+  padding: 4px 2px;
+}
+.git-commit-cmp {
+  border: none;
+  background: transparent;
+  color: var(--dim);
+  font: 11px/1 var(--ui);
+  padding: 1px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  opacity: 0;
+}
+.git-commit-row:hover .git-commit-cmp,
+.git-commit-cmp:focus { opacity: 1; }
+.git-commit-cmp:hover {
+  background: var(--bg4);
+  color: var(--accent-fg);
+}
+
+/* ---------- Quick-Ask AI Popover & AI Review Pane (web/src/ai-review.js) ---------- */
+.ask-ai-popover {
+  position: fixed;
+  z-index: 220;
+  width: 420px;
+  max-width: calc(100vw - 24px);
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg2);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ask-ai-popover[hidden] { display: none; }
+.ask-ai-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ask-ai-ref {
+  font: 11px/1.3 var(--mono);
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ask-ai-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ask-ai-preset-accent {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  color: var(--accent-fg);
+}
+.ask-ai-picker {
+  display: flex;
+  gap: 6px;
+}
+.ask-ai-picker select { flex: 1; min-width: 0; }
+.ask-ai-input-row {
+  display: flex;
+  gap: 6px;
+}
+.ask-ai-input-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  font: 12px/1.4 var(--ui);
+}
+.air-picker-row {
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg2);
+}
+.air-picker-row select { flex: 1; min-width: 0; }
+.air-running, .air-error {
+  padding: 12px;
+  font: 12px/1.45 var(--ui);
+  color: var(--dim);
+}
+.air-error { color: var(--gd); }
+.air-card {
+  margin: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.air-card.inserted {
+  opacity: 0.72;
+  border-color: color-mix(in srgb, var(--gi) 45%, var(--line));
+}
+.air-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.air-sev {
+  font: 700 10px/1.2 var(--mono);
+  text-transform: uppercase;
+  padding: 2px 5px;
+  border-radius: 4px;
+  flex: none;
+}
+.air-sev-bug { background: color-mix(in srgb, var(--gd) 22%, transparent); color: var(--gd); }
+.air-sev-warning { background: color-mix(in srgb, var(--gm, #e5c07b) 22%, transparent); color: var(--gm, #e5c07b); }
+.air-sev-suggestion,
+.air-sev-question { background: color-mix(in srgb, var(--accent) 20%, transparent); color: var(--accent-fg); }
+.air-sev-nit { background: var(--bg3); color: var(--dim); }
+.air-loc {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--accent-fg);
+  font: 11px/1.3 var(--mono);
+  cursor: pointer;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.air-loc:hover { text-decoration: underline; }
+.air-card-title {
+  font: 600 12.5px/1.35 var(--ui);
+  color: var(--fg);
+}
+.air-card-body {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 6px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  font: 12px/1.4 var(--ui);
+}
+.air-card-fix {
+  font: 11px/1.35 var(--mono);
+  color: var(--dim);
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--bg3);
+}
+.air-card-fix span { font-weight: 600; color: var(--fg); }
+.air-card-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.air-insert-btn.done {
+  color: var(--gi);
+  border-color: color-mix(in srgb, var(--gi) 45%, var(--line));
+}
+.air-diff-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 5px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font: 700 9.5px/1.5 var(--mono);
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+/* ---------- Hands-Free Verify Loop (web/src/verify.js) ---------- */
+.pr-verify-btn.vfy-pass {
+  color: var(--gi);
+  border-color: color-mix(in srgb, var(--gi) 50%, var(--line));
+}
+.pr-verify-btn.vfy-fail {
+  color: var(--gd);
+  border-color: color-mix(in srgb, var(--gd) 55%, var(--line));
+}
+.pr-verify-btn.vfy-running {
+  color: var(--accent-fg);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+.verify-dialog {
+  width: 680px;
+  max-width: calc(100vw - 32px);
+}
+.vfy-cmd-row {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.vfy-cmd-row input { flex: 1; }
+.vfy-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+.vfy-sug-chip {
+  padding: 3px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg3);
+  color: var(--fg);
+  font: 11px/1.3 var(--ui);
+  cursor: pointer;
+}
+.vfy-sug-chip:hover { border-color: var(--accent); }
+.vfy-faint { font: 11px/1.4 var(--ui); color: var(--dim); }
+.vfy-auto-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 12px/1.4 var(--ui);
+  color: var(--fg);
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+.vfy-output {
+  margin: 0;
+  padding: 10px;
+  max-height: 280px;
+  overflow: auto;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  font: 11.5px/1.45 var(--mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ---------- PR-Aware Code Understanding Enhancements ---------- */
+.cu-anchor-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  margin-bottom: 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg2));
+  color: var(--fg);
+  font: 11px/1.3 var(--mono);
+  align-self: flex-start;
+}
+.cu-anchor-pill[hidden] { display: none; }
+.cu-prdiff-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 6px;
+  font: 500 11.5px/1.2 var(--ui);
+  color: var(--dim);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.cu-prdiff-wrap[hidden] { display: none; }
+.fg-change-badge {
+  font: 700 9.5px/1.2 var(--mono);
+  text-transform: uppercase;
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex: none;
+}
+.fg-cb-added { background: color-mix(in srgb, var(--gi) 22%, transparent); color: var(--gi); }
+.fg-cb-modified { background: color-mix(in srgb, var(--gm, #e5c07b) 22%, transparent); color: var(--gm, #e5c07b); }
+.fg-cb-removed { background: color-mix(in srgb, var(--gd) 22%, transparent); color: var(--gd); }
+.fg-card.fg-change-added .fg-card-head { border-left: 3px solid var(--gi); }
+.fg-card.fg-change-modified .fg-card-head { border-left: 3px solid var(--gm, #e5c07b); }
+.fg-card.fg-change-removed .fg-card-head { border-left: 3px solid var(--gd); }

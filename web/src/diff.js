@@ -5,8 +5,9 @@
 // Unlike the code viewport this is not virtualized -- a file's own diff is
 // bounded in size, so a plain DOM render is simple and fast enough.
 import { $, $$, S, doc_, esc, api, apiPostJson, MOD } from './state.js';
-import { on } from './bus.js';
+import { on, emit } from './bus.js';
 import { showToast } from './ui.js';
+import { matchesPRFilter, isPRIncrementalActive, getPRIncrementalRange } from './prfilters.js';
 import { syncPreview } from './markdown.js';
 import { setStatusNote, updateStatus } from './status.js';
 import { wordAtPoint } from './cursor.js';
@@ -104,12 +105,14 @@ async function drawDiff(d, force = false) {
        from a commit back to the tree, can leave an earlier request in flight;
        without this its answer would land in a doc that has since been pointed
        somewhere else and show the wrong commit's diff. */
-    const ref = d.diffRef || '';
-    const base = d.diffBase || '';
+    const inc = (!d.diffRef && !d.diffBase && isPRIncrementalActive()) ? getPRIncrementalRange() : null;
+    const ref = d.diffRef || inc?.head || '';
+    const base = d.diffBase || inc?.base || '';
     try {
       d.diffReq = api('/api/diff', { path: d.path, ref, base });
       const j = await d.diffReq;
-      if ((d.diffRef || '') !== ref || (d.diffBase || '') !== base) return;
+      const curInc = (!d.diffRef && !d.diffBase && isPRIncrementalActive()) ? getPRIncrementalRange() : null;
+      if ((d.diffRef || curInc?.head || '') !== ref || (d.diffBase || curInc?.base || '') !== base) return;
       d.diffText = j.diff || '';
       d.diffHunks = j.hunks || parseDiff(d.diffText);
       // In a PR review session the server also splits the diff at the PR's
@@ -119,7 +122,8 @@ async function drawDiff(d, force = false) {
       d.prDiffHunks = j.prHunks !== undefined ? j.prHunks : (j.prDiff !== undefined ? parseDiff(j.prDiff) : undefined);
       d.yourDiffHunks = j.yourHunks !== undefined ? j.yourHunks : (j.yourDiff !== undefined ? parseDiff(j.yourDiff) : undefined);
     } catch (e) {
-      if ((d.diffRef || '') !== ref || (d.diffBase || '') !== base) return;
+      const curInc = (!d.diffRef && !d.diffBase && isPRIncrementalActive()) ? getPRIncrementalRange() : null;
+      if ((d.diffRef || curInc?.head || '') !== ref || (d.diffBase || curInc?.base || '') !== base) return;
       d.diffText = '';
       d.diffHunks = [];
       d.prDiffHunks = undefined;
@@ -185,7 +189,7 @@ function renderDiff(d) {
   }
   const strip = reviewStrip(d);
   if (strip) frag.append(strip);
-  if (S.meta?.pr && d.prDiffHunks !== undefined) {
+  if (S.meta?.pr && d.prDiffHunks !== undefined && !isPRIncrementalActive()) {
     const prHunks = d.prDiffHunks || [];
     const yourHunks = d.yourDiffHunks || [];
     // Opened from the sidebar's "Yours" or "PR changes" scope: open the
@@ -385,15 +389,75 @@ export function isFileViewed(path) {
   return viewedFiles.has(path);
 }
 
+function syncViewedRowDOM(path, viewed) {
+  for (const row of $$('#tree .tr.file[data-file="' + CSS.escape(path) + '"]')) {
+    row.classList.toggle('file-viewed', viewed);
+    const cb = row.querySelector('.pr-viewed-cb');
+    if (cb) {
+      cb.classList.toggle('checked', viewed);
+      cb.setAttribute('aria-pressed', viewed ? 'true' : 'false');
+      cb.textContent = viewed ? '✓' : '';
+      cb.title = viewed ? 'Viewed — click to unmark (Alt+V)' : 'Mark file as viewed (Alt+V)';
+    }
+  }
+  const active = doc_();
+  if (active && active.path === path) {
+    const stripBtn = diffview?.querySelector('[data-toggle-viewed]');
+    if (stripBtn) stripBtn.classList.toggle('active', viewed);
+  }
+}
+
+export function syncViewedState(viewedMap = {}, fileHashes = {}) {
+  viewedFiles.clear();
+  for (const [p, savedHash] of Object.entries(viewedMap || {})) {
+    const curHash = fileHashes?.[p];
+    // Auto-invalidate viewed state if the file's hash changed after Pull/force-push.
+    if (!curHash || !savedHash || curHash === savedHash) {
+      viewedFiles.add(p);
+    }
+  }
+  for (const row of $$('#tree .tr.file')) {
+    const p = row.dataset.file;
+    if (p) syncViewedRowDOM(p, viewedFiles.has(p));
+  }
+  emit('pr:viewed', { count: viewedFiles.size });
+}
+
 export function toggleFileViewed(path) {
   if (!path) return false;
   if (viewedFiles.has(path)) viewedFiles.delete(path);
   else viewedFiles.add(path);
   const viewed = viewedFiles.has(path);
-  for (const row of $$('#tree .tr.file[data-file="' + CSS.escape(path) + '"]')) {
-    row.classList.toggle('file-viewed', viewed);
+  syncViewedRowDOM(path, viewed);
+  emit('pr:viewed', { path, viewed, count: viewedFiles.size });
+  if (S.meta?.pr) {
+    apiPostJson('/api/pr/viewed', { path, viewed }).then(j => {
+      if (S.meta?.pr && j?.viewedFiles) {
+        S.meta.pr.viewedFiles = j.viewedFiles;
+        if (j.fileHashes) S.meta.pr.fileHashes = j.fileHashes;
+      }
+    }).catch(() => {});
   }
   return viewed;
+}
+
+export function stepNextUnviewedFile() {
+  const d = doc_();
+  const files = currentChangedFiles(d);
+  if (!files.length) {
+    showToast('✓', 'No changed files in current filter');
+    return false;
+  }
+  const curIdx = d ? files.findIndex(f => f.path === d.path) : -1;
+  const next = files.slice(curIdx + 1).find(f => !isFileViewed(f.path)) ||
+               files.slice(0, Math.max(0, curIdx + 1)).find(f => !isFileViewed(f.path));
+  if (!next) {
+    showToast('✓', 'All files in this filter are viewed');
+    return false;
+  }
+  if (commitStepHandler && d) commitStepHandler(d, next);
+  else if (commitStepHandler) commitStepHandler({ path: '', diffRef: '' }, next);
+  return true;
 }
 
 function currentChangedFiles(d = doc_()) {
@@ -407,14 +471,19 @@ function currentChangedFiles(d = doc_()) {
   // inside collapsed folders are not rendered but still need stepping to.
   const list = [];
   const seen = new Set();
-  for (const p of S.meta?.gitFiles || []) {
+  const inPR = !!S.meta?.pr;
+  const sourcePaths = inPR
+    ? [...Object.keys(S.meta.pr.files || {}), ...(S.meta.gitFiles || [])]
+    : (S.meta?.gitFiles || []);
+  for (const p of sourcePaths) {
     if (p && !seen.has(p)) {
+      if (inPR && !matchesPRFilter(p)) continue;
       seen.add(p);
       const row = $('#tree .tr.file[data-file="' + CSS.escape(p) + '"]');
-      list.push({ path: p, status: row?.dataset.st || 'M' });
+      list.push({ path: p, status: row?.dataset.st || S.meta?.pr?.files?.[p] || 'M' });
     }
   }
-  if (d?.path && d.diffAvailable && !seen.has(d.path)) {
+  if (d?.path && d.diffAvailable && !seen.has(d.path) && (!inPR || matchesPRFilter(d.path))) {
     list.push({ path: d.path, status: 'M' });
   }
   return list;
@@ -1201,4 +1270,5 @@ export function initDiff() {
   }
   on('tab:activated', () => syncDiffView());
   on('tabs:cleared', () => syncDiffView());
+  on('pr:filter', () => syncDiffView(true));
 }

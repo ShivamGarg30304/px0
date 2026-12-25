@@ -9,7 +9,10 @@
 import { $, S, doc_, esc, api, apiPostJson, keyLabel, withKeys } from './state.js';
 import { showToast } from './ui.js';
 import { setReviewHandler, SEL_MENU_ITEMS } from './selbar.js';
-import { diffview, setPRSyncHandler } from './diff.js';
+import { diffview, setPRSyncHandler, syncViewedState, isFileViewed, stepNextUnviewedFile, syncDiffView } from './diff.js';
+import { bootPRFilters, matchesPRFilter, setPRIncrementalState, isPRIncrementalActive, renderPRFilterBar } from './prfilters.js';
+import { setAIDraftInserter, syncDiffAIFindings } from './ai-review.js';
+import { refreshVerifyStatus, maybeAutoVerify } from './verify.js';
 import { reloadWorkspace } from './agent.js';
 import { openFile } from './tabs.js';
 import { refreshTree } from './tree.js';
@@ -36,6 +39,17 @@ export function initPR() {
   }
   setReviewHandler(openCommentComposer);
   setPRSyncHandler(renderMarkersForActiveDoc);
+  setAIDraftInserter(async ({ path, line, side, body }) => {
+    const c = await apiPostJson('/api/pr/comments', { path, line, side: side || 'RIGHT', body });
+    comments.push(c);
+    expandedKeys.add('thread:' + threadKey(path, side || 'RIGHT', line));
+    renderBar();
+    renderCommentsPanel();
+    renderMarkersForActiveDoc();
+    return c;
+  });
+  syncViewedState(meta.viewedFiles || {}, meta.fileHashes || {});
+  bootPRFilters();
   injectFooterButton();
   wireBarButtons();
   wireCommentsPanel();
@@ -43,8 +57,11 @@ export function initPR() {
   initPRMerge({ meta: () => meta, onMerged: refreshPRMeta, onChange: renderBar });
   // A token connected mid-review applies at once: re-read what it unlocks.
   on('forge:connected', refreshPRMeta);
+  on('pr:viewed', prUpdateViewedProgress);
+  on('pr:filter', prUpdateViewedProgress);
   refreshComments();
   refreshExistingComments();
+  refreshVerifyStatus();
 }
 
 // Re-fetches PR metadata and comments after an external change to the
@@ -58,6 +75,8 @@ export async function refreshPRMeta() {
     const filesChanged = JSON.stringify(meta.files || []) !== JSON.stringify(j.files || []);
     meta = { ...meta, ...j };
     S.meta.pr = meta; // the tree reads the PR's file set from here
+    syncViewedState(meta.viewedFiles || {}, meta.fileHashes || {});
+    renderPRFilterBar();
     renderBar();
     if (filesChanged) await refreshTree(); // rows carry a pr-file flag from that set
   } catch {
@@ -66,6 +85,7 @@ export async function refreshPRMeta() {
   await refreshExistingComments();
   await refreshComments();
   await refreshMergeStatus();
+  await refreshVerifyStatus();
 }
 
 function fmtTime(iso) {
@@ -169,6 +189,89 @@ function renderBar() {
   }
   const composeEl = $('#pr-issue-compose');
   if (composeEl) composeEl.hidden = false;
+  prUpdateViewedProgress();
+  prUpdateIncrementalControls();
+}
+
+function prUpdateViewedProgress() {
+  const prog = $('#pr-viewed-progress');
+  const nextBtn = $('#pr-next-unviewed');
+  if (!meta) return;
+  const all = Object.keys(meta.files || {}).filter(p => matchesPRFilter(p));
+  const viewed = all.filter(p => isFileViewed(p)).length;
+  if (prog) {
+    prog.hidden = all.length === 0;
+    prog.textContent = `${viewed} / ${all.length} viewed`;
+    prog.classList.toggle('all-done', all.length > 0 && viewed === all.length);
+  }
+  if (nextBtn) {
+    nextBtn.hidden = all.length === 0 || viewed >= all.length;
+  }
+}
+
+function prUpdateIncrementalControls() {
+  const incBtn = $('#pr-inc-toggle');
+  const markBtn = $('#pr-mark-reviewed');
+  if (!meta) return;
+  const hasNewCommits = !!(meta.lastReviewedSHA && meta.headSHA && meta.lastReviewedSHA !== meta.headSHA);
+  if (incBtn) {
+    incBtn.hidden = !hasNewCommits;
+    const on_ = isPRIncrementalActive();
+    incBtn.classList.toggle('active', on_);
+    incBtn.textContent = on_ ? 'Showing: Since last review' : 'Since last review';
+    incBtn.title = hasNewCommits
+      ? `Compare ${meta.lastReviewedSHA.slice(0, 7)}..${meta.headSHA.slice(0, 7)}`
+      : 'No new commits since last review';
+  }
+  if (markBtn) {
+    markBtn.hidden = !meta.headSHA;
+    const upToDate = meta.lastReviewedSHA && meta.lastReviewedSHA === meta.headSHA;
+    markBtn.textContent = upToDate ? 'Reviewed ✓' : 'Mark reviewed';
+    markBtn.disabled = !!upToDate;
+  }
+}
+
+async function prMarkReviewed() {
+  if (!meta?.headSHA) return;
+  try {
+    const j = await apiPostJson('/api/pr/mark-reviewed', { sha: meta.headSHA });
+    meta.lastReviewedSHA = j.lastReviewedSHA || meta.headSHA;
+    if (isPRIncrementalActive()) {
+      setPRIncrementalState(false);
+    }
+    prUpdateIncrementalControls();
+    showToast('✓', `Marked reviewed at ${meta.lastReviewedSHA.slice(0, 7)}`);
+  } catch (e) {
+    showToast('!', e.message || 'Could not save review checkpoint');
+  }
+}
+
+async function prToggleIncremental() {
+  if (!meta) return;
+  if (isPRIncrementalActive()) {
+    setPRIncrementalState(false);
+    prUpdateIncrementalControls();
+    syncDiffView(true);
+    return;
+  }
+  if (!meta.lastReviewedSHA || !meta.headSHA) return;
+  try {
+    const j = await api('/api/pr/incremental', { base: meta.lastReviewedSHA, head: meta.headSHA });
+    const paths = (j.files || []).map(f => f.path);
+    setPRIncrementalState(true, j.base, j.head, paths);
+    prUpdateIncrementalControls();
+    showToast('✓', `Showing ${paths.length} file${paths.length === 1 ? '' : 's'} changed since ${j.base.slice(0, 7)}`);
+    if (paths.length) {
+      const d = doc_();
+      if (!d || !paths.includes(d.path)) {
+        await openFile(paths[0], { view: 'diff' });
+      } else {
+        syncDiffView(true);
+      }
+    }
+  } catch (e) {
+    showToast('!', e.message || 'Could not compute incremental diff');
+  }
 }
 
 // The forge this workspace talks to (GitHub, GitLab, ...), as /api/meta
@@ -190,6 +293,9 @@ function wireBarButtons() {
   $('#pr-issue-compose-send')?.addEventListener('click', sendNewIssueComment);
   $('#pr-checkout-local')?.addEventListener('click', checkoutLocalPR);
   $('#pr-readonly-note')?.addEventListener('click', nudgeForgeToken);
+  $('#pr-next-unviewed')?.addEventListener('click', stepNextUnviewedFile);
+  $('#pr-mark-reviewed')?.addEventListener('click', prMarkReviewed);
+  $('#pr-inc-toggle')?.addEventListener('click', prToggleIncremental);
 }
 
 async function checkoutLocalPR() {
@@ -296,6 +402,7 @@ async function pollPRBatch(id, count) {
       showToast('✓', `Batch applied ${count} comments!`);
       await reloadWorkspace(null);
       await refreshComments();
+      maybeAutoVerify('Batch Apply');
     } catch (e) {
       if (btn) {
         btn.disabled = false;
@@ -321,6 +428,8 @@ async function submitReview(event) {
   try {
     await apiPostJson('/api/pr/submit', { event, body });
     comments = [];
+    if (meta?.headSHA) meta.lastReviewedSHA = meta.headSHA;
+    if (isPRIncrementalActive()) setPRIncrementalState(false);
     if (bodyEl) bodyEl.value = '';
     closeAllComposers();
     renderBar();
@@ -567,6 +676,7 @@ function renderMarkersForActiveDoc() {
     });
     el.querySelector('.diff-code')?.before(badge);
   }
+  syncDiffAIFindings();
 }
 
 /* ---------- bottom panel: existing comments + drafts, always open ---------- */

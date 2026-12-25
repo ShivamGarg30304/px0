@@ -122,7 +122,7 @@ export async function openFile(path, opts = {}) {
     let j;
     const start = line ? Math.max(0, Math.floor((line - 1) / CHUNK) * CHUNK) : 0;
     try {
-      j = await api('/api/file', { path, start, count: CHUNK, ref });
+      j = await api('/api/file', { path, start, count: CHUNK, ref, base });
     } catch (e) {
       setStatusNote(path + ': ' + e.message, 4000);
       return;

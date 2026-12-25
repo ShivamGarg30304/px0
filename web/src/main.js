@@ -29,6 +29,10 @@ import { initPR } from './pr.js';
 import { initLineComment } from './linecomment.js';
 import { initUnpushed, refreshUnpushed } from './unpushed.js';
 import { initPRScope } from './prscope.js';
+import { initPRFilters } from './prfilters.js';
+import { initCompare } from './compare.js';
+import { initAIReview } from './ai-review.js';
+import { initVerify } from './verify.js';
 import { initEditView } from './editview.js';
 import { initNewItem } from './newitem.js';
 import { initTips, startTipsAsync } from './tips.js';
@@ -67,6 +71,10 @@ initImageViewer();
 initLineComment();
 initUnpushed();
 initPRScope();
+initPRFilters();
+initCompare();
+initAIReview();
+initVerify();
 
 // Bootstrap application lifecycle
 (async function boot() {

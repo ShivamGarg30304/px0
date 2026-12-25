@@ -125,6 +125,7 @@ px0 is structured into decoupled core files and modular `internal/` packages:
 | `/api/unpushed`       | `GET`  | List commits on local branch not yet pushed to upstream                 | JSON (`{available, upstream, commits}`)    |
 | `/api/commitfiles`    | `GET`  | Files touched by a specific commit (`?sha=...`)                         | JSON array of file records                 |
 | `/api/commitdetail`   | `GET`  | Commit author, message, and diffstat summary (`?sha=...`)               | JSON commit details                        |
+| `/api/compare/files`  | `GET`  | Changed files between any two git refs (`?base=...&head=...`)           | JSON (`{base, head, files}`)               |
 | `/api/reindex`        | `POST` | Re-runs index walk and git status on demand                             | JSON (`{files, indexMs}`)                  |
 | `/api/lsp/def`        | `GET`  | Go-to-Definition via LSP (`?path=...&line=...&col=...`)                 | JSON array of target locations             |
 | `/api/lsp/refs`       | `GET`  | Find References via LSP                                                 | JSON array of reference locations          |
@@ -164,6 +165,14 @@ px0 is structured into decoupled core files and modular `internal/` packages:
 | `/api/pr/comments/review-reply` | `POST` | Reply to an existing PR review comment thread                  | JSON (`{ok: true}`)                        |
 | `/api/pr/comments/resolve` | `POST` | Resolve or unresolve an inline PR review comment thread             | JSON (`{ok, threadId, resolved}`)          |
 | `/api/pr/checkout-local` | `POST` | Upgrade an API-first (`-fast`) PR session into a local git worktree  | JSON (`{ok, fastMode, root, localRepo}`)   |
+| `/api/pr/viewed`      | `POST` | Persist viewed-file state keyed by file/patch hash for active PR        | JSON (`{ok, viewedFiles, fileHashes}`)     |
+| `/api/pr/mark-reviewed` | `POST` | Record last-reviewed PR head SHA checkpoint                           | JSON (`{ok, lastReviewedSHA}`)             |
+| `/api/pr/incremental` | `GET`  | Changed files between last-reviewed SHA and PR head (`?base=&head=`)    | JSON (`{base, head, files}`)               |
+| `/api/pr/ai/suggest-comments` | `POST` | Run AI review / comment suggestions for selection, file, or PR  | JSON `AIReviewRun`                         |
+| `/api/pr/ai/suggestions` | `GET` | Fetch latest or specific AI review suggestion run (`?id=...`)         | JSON `AIReviewRun` or `{latest, runs}`     |
+| `/api/verify/status`  | `GET`  | Configured verify command, manifest suggestions, and latest run state   | JSON verify status                         |
+| `/api/verify/run`     | `POST` | Run user-approved build/test verification command                       | JSON (`{ok, run}`)                         |
+| `/api/verify/cancel`  | `POST` | Cancel an in-flight verification command                                | JSON (`{ok, cancelled, run}`)              |
 | `/api/pr/merge-status`| `GET`  | Fetch PR mergeability status and allowed merge methods                  | JSON (`{canMerge, state, methods, ...}`)   |
 | `/api/pr/merge`       | `POST` | Merge PR using chosen method (`merge`, `squash`, `rebase`)              | JSON (`{merged, message, sha}`)            |
 | `/api/pr/merge-message` | `POST`| Dispatch harness to generate PR merge/squash message                    | JSON job snapshot                          |

@@ -1,7 +1,8 @@
 // web/src/tree.js
 import { $, $$, esc, api, apiPost, apiPostJson, S } from './state.js';
 import { openFile } from './tabs.js';
-import { syncDiffView, focusDiffScope, isFileViewed } from './diff.js';
+import { syncDiffView, focusDiffScope, isFileViewed, toggleFileViewed } from './diff.js';
+import { applyPRFileFilterToTree } from './prfilters.js';
 import { showToast, copyToClipboard } from './ui.js';
 import { closeSelMenu } from './selbar.js';
 import { emit, on } from './bus.js';
@@ -55,18 +56,22 @@ function renderTreeChildren(children, container, depth) {
     const g = GIT_STATUS[c.status];
     const gc = g ? ' dirty ' + g[0] : '';
     const isYou = !!c.yourStatus;
-    const yc = (isYou ? ' your-change' : '') + (prFileMap()?.[c.path] ? ' pr-file' : '');
+    const isPRFile = !!prFileMap()?.[c.path];
+    const yc = (isYou ? ' your-change' : '') + (isPRFile ? ' pr-file' : '');
     const youBadge = isYou ? '<span class="gs-you-tag" title="Modified by you in this review session">YOU</span>' : '';
     const badge = g ? '<span class="gs' + (isYou ? ' gs-you' : '') + '" title="' + (isYou ? 'Your change (' + c.yourStatus + '), git: ' + g[1] : 'git: ' + g[1]) + '">' + esc(c.status) + '</span>' + youBadge : '';
     const showTick = S.meta?.pr ? isYou : !!g;
     const isStaged = !!(showTick && c.staged);
     const isPartial = isStaged && !!c.partial;
-    const sc = (isStaged ? ' is-staged' : '') + (isFileViewed(c.path) ? ' file-viewed' : '');
+    const viewed = isFileViewed(c.path);
+    const sc = (isStaged ? ' is-staged' : '') + (viewed ? ' file-viewed' : '');
     const tick = showTick ? '<button type="button" class="stage-tick' + (isStaged ? ' staged' : '') + (isPartial ? ' partial' : '') + '" data-stage="' + esc(c.path) + '" aria-pressed="' + (isStaged ? 'true' : 'false') + '" title="' + stageTickTitle(isStaged, isPartial) + '"></button>' : '';
+    const viewedCb = isPRFile ? '<button type="button" class="pr-viewed-cb' + (viewed ? ' checked' : '') + '" data-viewed-path="' + esc(c.path) + '" aria-pressed="' + (viewed ? 'true' : 'false') + '" title="' + (viewed ? 'Viewed — click to unmark (Alt+V)' : 'Mark file as viewed (Alt+V)') + '">' + (viewed ? '✓' : '') + '</button>' : '';
     return '<div class="tr file' + ig + gc + yc + sc + '" data-file="' + esc(c.path) + '"' + (c.status ? ' data-st="' + esc(c.status) + '"' : '') + (c.yourStatus ? ' data-yst="' + esc(c.yourStatus) + '"' : '') + ' style="padding-left:' + (pad + 12) + 'px" title="Open ' + esc(c.path) + note + '">' +
-      '<span class="ic" data-t="' + fileKind(c.name) + '"></span><span class="nm">' + esc(c.name) + '</span>' + badge + tick + menuBtn + '</div>';
+      '<span class="ic" data-t="' + fileKind(c.name) + '"></span><span class="nm">' + esc(c.name) + '</span>' + badge + viewedCb + tick + menuBtn + '</div>';
   }).join('');
   relabelTreeBadges(container);
+  applyPRFileFilterToTree();
 }
 
 export async function drawTree(dir, container, depth, isCurrent) {
@@ -501,6 +506,7 @@ export async function patchTreeGitStatus(statuses = {}, dirtyDirs = {}, staged =
   }
 
   relabelTreeBadges();
+  applyPRFileFilterToTree();
   markTreeCleanState();
 }
 
@@ -690,6 +696,13 @@ export function initTree() {
         const at = menuBtn.getBoundingClientRect();
         openTreeMenu(row, at.right + 2, at.top);
       }
+      return;
+    }
+    const viewedCb = e.target.closest('.pr-viewed-cb');
+    if (viewedCb) {
+      e.stopPropagation();
+      e.preventDefault();
+      toggleFileViewed(viewedCb.dataset.viewedPath);
       return;
     }
     const tick = e.target.closest('.stage-tick');
