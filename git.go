@@ -1294,6 +1294,41 @@ func validGitRef(ref string) bool {
 	return true
 }
 
+// gitCompareRefs lists branches and tags available in root for the commit
+// compare picker.
+func gitCompareRefs(root string) (branches []string, tags []string) {
+	info := gitProbe(root)
+	if !info.ok {
+		return []string{}, []string{}
+	}
+	if out, err := gitCmdFor(info, root, "for-each-ref", "--sort=-committerdate", "--count=30", "--format=%(refname:short)", "refs/heads", "refs/remotes").Output(); err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" && !strings.HasSuffix(line, "/HEAD") {
+				branches = append(branches, line)
+			}
+		}
+	}
+	if out, err := gitCmdFor(info, root, "tag", "--sort=-creatordate").Output(); err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" {
+				tags = append(tags, line)
+				if len(tags) >= 20 {
+					break
+				}
+			}
+		}
+	}
+	if branches == nil {
+		branches = []string{}
+	}
+	if tags == nil {
+		tags = []string{}
+	}
+	return branches, tags
+}
+
 // gitCompareFiles lists the files changed between two refs (base..head) along
 // with per-file addition/deletion line counts from --numstat.
 func gitCompareFiles(root, base, head string) []CommitFile {

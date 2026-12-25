@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -1163,7 +1164,10 @@ func buildUnderstandingFlowPrompt(question, rel string, startLine, endLine int, 
 func (s *Server) buildUnderstandingPRDiffContext(excludeAssets bool) string {
 	patterns := parseAssetPatterns(prAssetPatternString())
 	var b strings.Builder
-	const maxBytes = 24 << 10
+	maxBytes := 14 << 10
+	if runtime.GOOS == "windows" {
+		maxBytes = 4500
+	}
 	if s.pr != nil {
 		s.pr.mu.Lock()
 		title, num, base, head, fast := s.pr.meta.Title, s.pr.meta.Number, s.pr.meta.BaseRef, s.pr.meta.HeadRef, s.pr.fastMode

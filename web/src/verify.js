@@ -147,6 +147,14 @@ export function initVerify() {
       if (inp) inp.value = chip.dataset.vfyCmd;
     }
   });
+  $('#vfy-auto-run')?.addEventListener('change', async e => {
+    const on_ = !!e.currentTarget.checked;
+    if (vfyStatus) vfyStatus.autoRun = on_;
+    try {
+      await apiPostJson('/api/settings', { updates: { 'verify.autoRun': on_ } });
+      showToast('✓', on_ ? 'Auto-verify enabled' : 'Auto-verify disabled');
+    } catch {}
+  });
   $('#vfy-run-btn')?.addEventListener('click', () => {
     runVerifyCommand($('#vfy-cmd-input')?.value || '', {
       save: true,

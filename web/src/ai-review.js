@@ -1,6 +1,6 @@
 // web/src/ai-review.js
 // Diff Selection Quick-Ask Popover (Alt+Q), Suggest-and-Insert PR Comments,
-// and Full PR-Scoped AI Review Pass. Works across all 4 forges and in -fast mode.
+// and Full PR / File AI Review Pass. Works across all 4 forges and in -fast mode.
 import { $, $$, esc, S, doc_, api, apiPostJson } from './state.js';
 import { showToast } from './ui.js';
 import { openFile } from './tabs.js';
@@ -18,6 +18,33 @@ const airInsertedIds = new Set();
 
 let airDraftInserter = null; // registered by pr.js so ai-review never creates a cycle
 export function setAIDraftInserter(fn) { airDraftInserter = fn; }
+
+function airSelectedHarness(fromPopover = false) {
+  const hEl = $(fromPopover ? '#ask-ai-harness' : '#air-harness');
+  const mEl = $(fromPopover ? '#ask-ai-model' : '#air-model');
+  return {
+    harness: (hEl && !hEl.disabled && hEl.value) || S.meta?.agent || '',
+    model: (mEl && !mEl.hidden && mEl.value) || S.meta?.agentModel || '',
+  };
+}
+
+function airSyncTopButton() {
+  const btn = $('#btn-top-aireview');
+  const badge = $('#top-aireview-badge');
+  if (!btn) return;
+  btn.hidden = !S.meta?.pr;
+  if (!badge) return;
+  const run = airActiveRun;
+  if (run?.running) {
+    badge.hidden = false;
+    badge.textContent = '…';
+  } else if (run?.suggestions?.length) {
+    badge.hidden = false;
+    badge.textContent = String(run.suggestions.length);
+  } else {
+    badge.hidden = true;
+  }
+}
 
 /* ---------- Quick-Ask Selection Popover (Alt+Q) ---------- */
 
@@ -46,13 +73,13 @@ export function openAskAIPopover(info) {
   pop.hidden = false;
   // Position near current selection if available, otherwise top-center of viewport.
   const sel = window.getSelection();
-  let left = Math.max(24, (window.innerWidth - 420) / 2);
+  let left = Math.max(24, (window.innerWidth - 440) / 2);
   let top = 96;
   if (sel && !sel.isCollapsed && sel.rangeCount) {
     const rect = sel.getRangeAt(0).getBoundingClientRect();
     if (rect.width || rect.height) {
-      left = Math.min(window.innerWidth - 440, Math.max(16, rect.left));
-      top = Math.min(window.innerHeight - 280, Math.max(64, rect.bottom + 8));
+      left = Math.min(window.innerWidth - 460, Math.max(16, rect.left));
+      top = Math.min(window.innerHeight - 290, Math.max(64, rect.bottom + 8));
     }
   }
   pop.style.left = left + 'px';
@@ -89,6 +116,7 @@ async function airRunPreset(preset, customText = '') {
     return;
   }
   if (preset === 'suggest-comments') {
+    const picked = airSelectedHarness(true);
     closeAskAIPopover();
     await runAISuggestComments({
       scope: 'selection',
@@ -96,7 +124,10 @@ async function airRunPreset(preset, customText = '') {
       l1: target.l1,
       l2: target.l2,
       side: target.side || 'RIGHT',
+      snippet: target.text || '',
       instruction: customText,
+      harness: picked.harness,
+      model: picked.model,
     });
     return;
   }
@@ -105,7 +136,7 @@ async function airRunPreset(preset, customText = '') {
   }
 }
 
-/* ---------- Suggest PR Comments & Full PR AI Review ---------- */
+/* ---------- Suggest PR Comments & Full PR / File AI Review ---------- */
 
 export async function runAISuggestComments({
   scope = 'pr',
@@ -113,12 +144,18 @@ export async function runAISuggestComments({
   l1 = 0,
   l2 = 0,
   side = 'RIGHT',
+  snippet = '',
   instruction = '',
+  harness = '',
+  model = '',
   force = false,
 } = {}) {
   showRightInspector('aireview');
   const excludeAssets = getActivePRFilter() !== 'assets';
-  airRenderStatus('Running AI review…', true);
+  const picked = airSelectedHarness(false);
+  const useHarness = harness || picked.harness;
+  const useModel = model || picked.model;
+  airRenderStatus('Starting AI review…', true);
   try {
     const run = await apiPostJson('/api/pr/ai/suggest-comments', {
       scope,
@@ -126,16 +163,36 @@ export async function runAISuggestComments({
       l1,
       l2,
       side,
+      snippet,
       instruction,
+      harness: useHarness,
+      model: useModel,
       excludeAssets,
       force,
     });
     airActiveRun = run;
     airRenderRun();
     if (run.running) airPollRun(run.id);
+    else syncDiffAIFindings();
   } catch (e) {
-    airRenderStatus(e.message || 'Could not start AI review', false);
+    airActiveRun = null;
+    airSyncTopButton();
+    airRenderStatus(e.message || 'Could not start AI review', false, true);
     showToast('!', e.message || 'Could not start AI review');
+  }
+}
+
+async function airCancelActiveRun() {
+  if (!airActiveRun?.id || !airActiveRun.running) return;
+  try {
+    const j = await apiPostJson('/api/pr/ai/cancel', { id: airActiveRun.id });
+    clearTimeout(airPollTimer);
+    if (j?.run) airActiveRun = j.run;
+    else airActiveRun.running = false;
+    airRenderRun();
+    showToast('✓', 'AI review stopped');
+  } catch (e) {
+    showToast('!', e.message || 'Could not stop AI review');
   }
 }
 
@@ -148,10 +205,10 @@ function airPollRun(id) {
       airRenderRun();
       syncDiffAIFindings();
       if (run.running) {
-        airPollTimer = setTimeout(tick, 600);
-      } else if (run.error) {
+        airPollTimer = setTimeout(tick, 700);
+      } else if (run.error && run.error !== 'cancelled') {
         showToast('!', 'AI review error: ' + run.error);
-      } else {
+      } else if (!run.error) {
         const n = (run.suggestions || []).length;
         showToast('✓', `AI review finished: ${n} suggestion${n === 1 ? '' : 's'}`);
       }
@@ -162,50 +219,76 @@ function airPollRun(id) {
   airPollTimer = setTimeout(tick, 500);
 }
 
-function airRenderStatus(text, loading) {
+function airRenderStatus(text, loading, isErr = false) {
   const list = $('#right-aireview-list');
   const badge = $('#right-aireview-badge');
+  const cancelBtn = $('#air-cancel');
   if (badge) badge.textContent = loading ? '…' : '0';
-  if (list && (!airActiveRun || loading)) {
-    list.innerHTML = `<div class="hint">${esc(text)}</div>`;
+  if (cancelBtn) cancelBtn.hidden = !loading;
+  if (list && (!airActiveRun || loading || isErr)) {
+    list.innerHTML = isErr
+      ? `<div class="air-error"><strong>AI review failed</strong><p>${esc(text)}</p></div>`
+      : `<div class="air-running"><span class="thr-spin"></span> ${esc(text)}</div>`;
   }
+  airSyncTopButton();
+}
+
+function airRawDetailsHtml(rawOutput) {
+  const txt = String(rawOutput || '').trim();
+  if (!txt) return '';
+  return `<details class="air-raw-details"><summary>View raw AI output</summary><pre class="air-raw-pre">${esc(txt)}</pre></details>`;
 }
 
 function airRenderRun() {
   const list = $('#right-aireview-list');
   const badge = $('#right-aireview-badge');
   const insertAllBtn = $('#air-insert-all');
+  const cancelBtn = $('#air-cancel');
+  const runPRBtn = $('#air-run-pr');
+  const runFileBtn = $('#air-run-file');
+  airSyncTopButton();
   if (!list) return;
 
   const run = airActiveRun;
   if (!run) {
     if (badge) badge.textContent = '0';
     if (insertAllBtn) insertAllBtn.hidden = true;
-    list.innerHTML = '<div class="hint">Click <b>Review with AI</b> in the PR bar or press <b>Alt+Q</b> on selected lines to generate structured PR comment suggestions.</div>';
+    if (cancelBtn) cancelBtn.hidden = true;
+    if (runPRBtn) runPRBtn.disabled = false;
+    if (runFileBtn) runFileBtn.disabled = false;
+    list.innerHTML = '<div class="hint">Click <b>Review PR</b>, <b>Review File</b>, or select lines and press <b>Alt+Q</b> to generate structured PR comment suggestions you can edit and insert as drafts.</div>';
     return;
   }
 
   const sugs = run.suggestions || [];
   if (badge) badge.textContent = run.running ? '…' : String(sugs.length);
+  if (cancelBtn) cancelBtn.hidden = !run.running;
+  if (runPRBtn) runPRBtn.disabled = !!run.running;
+  if (runFileBtn) runFileBtn.disabled = !!run.running;
 
   if (run.running) {
     if (insertAllBtn) insertAllBtn.hidden = true;
     const scopeLabel = run.scope === 'selection'
       ? `${run.path}:L${run.l1}-L${run.l2}`
-      : run.scope === 'file' ? run.path : 'PR diff (code only)';
-    list.innerHTML = `<div class="air-running"><span class="thr-spin"></span> Reviewing <b>${esc(scopeLabel)}</b> with <code>${esc(run.harness || 'agent')}</code>…</div>`;
+      : run.scope === 'file' ? run.path : 'PR code changes';
+    const sec = Math.max(0, Math.round((run.durationMs || 0) / 1000));
+    list.innerHTML = `<div class="air-running"><span class="thr-spin"></span><div><div>Reviewing <b>${esc(scopeLabel)}</b> with <code>${esc(run.harness || 'agent')}</code>${run.model ? ` (${esc(run.model)})` : ''}…</div><div class="air-running-sub">${sec}s elapsed · click <b>Stop</b> to cancel</div></div></div>`;
     return;
   }
 
   if (run.error) {
     if (insertAllBtn) insertAllBtn.hidden = true;
-    list.innerHTML = `<div class="air-error"><strong>AI review failed</strong><p>${esc(run.error)}</p></div>`;
+    list.innerHTML = `<div class="air-error"><strong>${run.error === 'cancelled' ? 'AI review cancelled' : 'AI review failed'}</strong><p>${esc(run.error)}</p>${airRawDetailsHtml(run.rawOutput)}</div>`;
     return;
   }
 
   if (!sugs.length) {
     if (insertAllBtn) insertAllBtn.hidden = true;
-    list.innerHTML = `<div class="hint">No issues suggested for this scope (${esc(run.harness || 'agent')}, ${(run.durationMs / 1000).toFixed(1)}s).</div>`;
+    const dur = ((run.durationMs || 0) / 1000).toFixed(1);
+    const note = run.rawOutput
+      ? 'No structured inline issues were parsed from the response. Inspect the raw output below or try reviewing a single file.'
+      : `No issues suggested for this scope (${run.harness || 'agent'}, ${dur}s).`;
+    list.innerHTML = `<div class="air-empty-wrap"><div class="hint">${esc(note)}</div>${airRawDetailsHtml(run.rawOutput)}</div>`;
     return;
   }
 
@@ -216,7 +299,9 @@ function airRenderRun() {
   }
 
   const canFixLocal = !S.meta?.pr?.fastMode;
-  list.innerHTML = sugs.map(s => {
+  const dur = ((run.durationMs || 0) / 1000).toFixed(1);
+  const metaLine = `<div class="air-run-meta">${sugs.length} suggestion${sugs.length === 1 ? '' : 's'} · ${esc(run.harness || 'agent')}${run.model ? ` (${esc(run.model)})` : ''} · ${dur}s</div>`;
+  list.innerHTML = metaLine + sugs.map(s => {
     const inserted = airInsertedIds.has(s.id);
     const loc = `${s.path}:${s.line}${s.side === 'LEFT' ? ' (base)' : ''}`;
     return `<article class="air-card${inserted ? ' inserted' : ''}" data-air-id="${esc(s.id)}">
@@ -232,7 +317,7 @@ function airRenderRun() {
         ${canFixLocal ? `<button type="button" class="footer-btn air-fix-btn" data-air-fix="${esc(s.id)}" title="Open inline agent edit at this location">Fix locally</button>` : ''}
       </div>
     </article>`;
-  }).join('');
+  }).join('') + airRawDetailsHtml(run.rawOutput);
 }
 
 async function airInsertSuggestion(id) {
@@ -292,6 +377,10 @@ export function syncDiffAIFindings() {
   }
 }
 
+export function bootAIReviewUI() {
+  airSyncTopButton();
+}
+
 export function initAIReview() {
   setAskAIHandler(openAskAIPopover);
 
@@ -331,8 +420,18 @@ export function initAIReview() {
     }
   });
 
+  $('#btn-top-aireview')?.addEventListener('click', () => showRightInspector('aireview'));
   $('#pr-review-ai')?.addEventListener('click', () => runAISuggestComments({ scope: 'pr' }));
-  $('#air-rerun')?.addEventListener('click', () => runAISuggestComments({ scope: 'pr', force: true }));
+  $('#air-run-pr')?.addEventListener('click', () => runAISuggestComments({ scope: 'pr', force: true }));
+  $('#air-run-file')?.addEventListener('click', () => {
+    const d = doc_();
+    if (!d?.path) {
+      showToast('!', 'Open a file first to review it');
+      return;
+    }
+    runAISuggestComments({ scope: 'file', path: d.path, force: true });
+  });
+  $('#air-cancel')?.addEventListener('click', airCancelActiveRun);
   $('#air-insert-all')?.addEventListener('click', async () => {
     const sugs = (airActiveRun?.suggestions || []).filter(s => !airInsertedIds.has(s.id));
     let count = 0;

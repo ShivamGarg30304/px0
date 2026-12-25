@@ -1159,8 +1159,8 @@ export function exportFlowAsSVG(flowView) {
   if (!flowView?.graph || !flowView?.layout) return '';
   const cs = getComputedStyle(document.documentElement);
   const bg = cs.getPropertyValue('--bg').trim() || '#1e1e2e';
-  const cardBg = cs.getPropertyValue('--panel').trim() || '#252536';
-  const border = cs.getPropertyValue('--border').trim() || '#3b3b52';
+  const cardBg = cs.getPropertyValue('--bg2').trim() || '#252536';
+  const border = cs.getPropertyValue('--line').trim() || '#3b3b52';
   const fg = cs.getPropertyValue('--fg').trim() || '#cdd6f4';
   const dim = cs.getPropertyValue('--dim').trim() || '#9399b2';
   const accent = cs.getPropertyValue('--accent').trim() || '#89b4fa';

@@ -91,7 +91,7 @@ function openTabMenu(index, x, y) {
    puts the tab back on the working tree, which is what "open this file" means
    everywhere else in px0. */
 export async function openFile(path, opts = {}) {
-  const { line, push = true, col, view, soft = false, ref = '', base = '', turnFiles = null, turnLabel = '' } = opts;
+  const { line, push = true, col, view, soft = false, ref = '', base = '', turnFiles = null, turnLabel = '', compareLabel = '' } = opts;
   const prev = doc_();
   const wantsDiff = view === 'diff';
   const wantsSource = view === 'source';
@@ -107,6 +107,7 @@ export async function openFile(path, opts = {}) {
     t.diffBase = base;
     t.turnFiles = turnFiles;
     t.turnLabel = turnLabel;
+    t.compareLabel = compareLabel;
     t.diffText = undefined;
     t.diffHunks = undefined;
     t.diffDismissed = false;
@@ -114,9 +115,10 @@ export async function openFile(path, opts = {}) {
     t.openedInDiffView = true;
     await loadGutter(t);
     if (base) t.diffAvailable = true;
-  } else if (idx >= 0 && (turnFiles !== null || turnLabel !== '')) {
+  } else if (idx >= 0 && (turnFiles !== null || turnLabel !== '' || compareLabel !== '')) {
     S.tabs[idx].turnFiles = turnFiles;
     S.tabs[idx].turnLabel = turnLabel;
+    S.tabs[idx].compareLabel = compareLabel;
   }
   if (idx < 0) {
     let j;
@@ -165,6 +167,7 @@ export async function openFile(path, opts = {}) {
       diffBase: base,
       turnFiles,
       turnLabel,
+      compareLabel,
     };
     if (!isImg) {
       for (let i = 0; i < j.lines.length; i++) d.lines[j.start + i] = j.lines[i];
@@ -373,6 +376,7 @@ export async function reloadOpenTabs({ onlyIfChanged = false } = {}) {
       diffBase: keep.diffBase || '',
       turnFiles: keep.turnFiles || null,
       turnLabel: keep.turnLabel || '',
+      compareLabel: keep.compareLabel || '',
       isEditing: !!keep.isEditing,
       dirty: !!keep.dirty,
       editContent: keep.editContent,
@@ -543,7 +547,8 @@ async function stepCommitFile(from, file) {
   const base = from.diffBase || '';
   const turnFiles = from.turnFiles || null;
   const turnLabel = from.turnLabel || '';
-  await openFile(file.path, { ref, base, turnFiles, turnLabel, view: 'diff' });
+  const compareLabel = from.compareLabel || '';
+  await openFile(file.path, { ref, base, turnFiles, turnLabel, compareLabel, view: 'diff' });
   const i = S.tabs.indexOf(from);
   if (i >= 0 && from !== doc_() && (from.diffRef || '') === ref) closeTab(i);
 }

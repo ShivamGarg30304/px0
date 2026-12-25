@@ -178,8 +178,12 @@ function renderDiff(d) {
       return;
     }
     frag.append(d.turnFiles ? reviewStrip(d) : commitStrip(d));
-    const title = d.turnLabel ? d.turnLabel : ('In commit ' + d.diffRef.slice(0, 7));
-    const sub = d.turnLabel ? 'snapshot diff for this agent turn' : 'this commit only, not the working tree';
+    const title = d.compareLabel
+      ? ('Compare: ' + d.compareLabel)
+      : (d.turnLabel ? d.turnLabel : ('In commit ' + d.diffRef.slice(0, 7)));
+    const sub = d.compareLabel
+      ? 'commit-to-commit comparison (click Compare in top bar to change refs)'
+      : (d.turnLabel ? 'snapshot diff for this agent turn' : 'this commit only, not the working tree');
     frag.append(createDiffSection(d, 'commit', title, sub,
       (bodyEl) => appendHunks(bodyEl, hunks, d.diffMode, false, false)));
     diffContent.append(frag);
@@ -500,8 +504,13 @@ function reviewStrip(d) {
       '<button type="button" class="dcs-step" data-review-step="-1" title="Previous changed file ([f)"' + (i <= 0 ? ' disabled' : '') + '>‹</button>' +
       '<button type="button" class="dcs-step" data-review-step="1" title="Next changed file (]f)"' + (i >= files.length - 1 ? ' disabled' : '') + '>›</button>'
     : '';
+  const incRange = isPRIncrementalActive() ? getPRIncrementalRange() : null;
+  const badgeHtml = d.compareLabel
+    ? '<span class="gs git-R" title="Commit comparison">' + esc(d.compareLabel) + '</span>'
+    : (d.turnLabel ? '<span class="gs git-M">' + esc(d.turnLabel) + '</span>'
+      : (incRange ? '<span class="gs git-A" title="Showing changes since last review">Since ' + esc(incRange.base.slice(0, 7)) + '</span>' : ''));
   el.innerHTML =
-    (d.turnLabel ? '<span class="gs git-M">' + esc(d.turnLabel) + '</span>' : '') +
+    badgeHtml +
     '<span class="dcs-path" title="' + esc(d.path) + '">' + esc(d.path) + '</span>' +
     '<span class="grow"></span>' +
     '<button type="button" class="dcs-step dcs-hunk-btn" data-hunk-step="-1" title="Previous diff hunk ([c)">↑ Hunk</button>' +

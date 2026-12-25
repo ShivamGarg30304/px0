@@ -21,6 +21,7 @@ import { exitMermaidFullscreen } from './mermaid.js';
 import { toggleDiff, stepDiffHunk, stepChangedFile, toggleFileViewed, stepNextUnviewedFile } from './diff.js';
 import { closeAskAIPopover } from './ai-review.js';
 import { closeVerifyModal } from './verify.js';
+import { isCompareOpen, closeCompare } from './compare.js';
 import { openSettings, closeSettings, isSettingsOpen } from './settings.js';
 import { handleVimKeyDown, isVimEnabled, getVimMode, showVimHelp, closeVimHelp } from './vim.js';
 import { handleImageKey } from './imageview.js';
@@ -122,6 +123,7 @@ export function initShortcuts() {
     if (e.key === 'Escape') {
       if (exitMermaidFullscreen()) return;
       if (!$('#ask-ai-popover')?.hidden) { closeAskAIPopover(); return; }
+      if (isCompareOpen()) { closeCompare(); return; }
       if (!$('#verify-modal')?.hidden) { closeVerifyModal(); return; }
       const lb = $('#img-lightbox');
       if (lb && !lb.hidden) { lb.hidden = true; return; }

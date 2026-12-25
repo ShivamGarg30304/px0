@@ -239,6 +239,16 @@ func TestValidGitRefAndCompareFilesAPI(t *testing.T) {
 	if code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid base ref, got %d", code)
 	}
+
+	// /api/compare/refs lists recent commits and presets.
+	code, refs := get(t, s, "/api/compare/refs")
+	if code != 200 {
+		t.Fatalf("/api/compare/refs = %d %v", code, refs)
+	}
+	commits, _ := refs["commits"].([]any)
+	if len(commits) < 2 {
+		t.Fatalf("expected at least 2 commits in /api/compare/refs, got %v", refs)
+	}
 }
 
 func TestParseAISuggestions(t *testing.T) {
@@ -252,6 +262,29 @@ func TestParseAISuggestions(t *testing.T) {
 	}
 	if sugs[1].Path != "pkg/default.go" || sugs[1].Line != 20 || sugs[1].Severity != "warning" {
 		t.Fatalf("unexpected sug[1]: %+v", sugs[1])
+	}
+
+	// Also handle stream-json event envelopes and prose with markdown [links].
+	streamRaw := "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"See [docs](https://example.com).\\n```json[{\\\"path\\\":\\\"a.go\\\",\\\"line\\\":5,\\\"severity\\\":\\\"bug\\\",\\\"comment\\\":\\\"Race condition.\\\"}]```\"}]}}\n"
+	unwrapped := extractHarnessText("claude", streamRaw)
+	sugs2 := parseAISuggestions(unwrapped, "", "RIGHT", 1)
+	if len(sugs2) != 1 || sugs2[0].Path != "a.go" || sugs2[0].Line != 5 || sugs2[0].Severity != "bug" {
+		t.Fatalf("stream-json suggestions = %+v (unwrapped=%q)", sugs2, unwrapped)
+	}
+}
+
+func TestPreparePromptForExecOverflowGuard(t *testing.T) {
+	short := "short prompt"
+	got, cleanup := preparePromptForExec(short)
+	defer cleanup()
+	if got != short {
+		t.Fatalf("short prompt modified: %q", got)
+	}
+	huge := strings.Repeat("a", windowsPromptArgLimit+5000)
+	got2, cleanup2 := preparePromptForExec(huge)
+	defer cleanup2()
+	if len(got2) > windowsPromptArgLimit && strings.Contains(got2, "px0-prompt-") {
+		t.Fatalf("pointer prompt too long: %d", len(got2))
 	}
 }
 
