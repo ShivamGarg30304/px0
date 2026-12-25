@@ -114,6 +114,18 @@ type PRMergeResult struct {
 	Message string `json:"message,omitempty"`
 }
 
+// PRFileDiff is one file changed by a pull/merge request, fetched directly
+// from the forge API for fast (API-first) PR review mode and sparse checkouts.
+type PRFileDiff struct {
+	Path      string `json:"path"`
+	OldPath   string `json:"oldPath,omitempty"`
+	Status    string `json:"status"` // "M", "A", "D", "R"
+	Additions int    `json:"additions"`
+	Deletions int    `json:"deletions"`
+	Patch     string `json:"patch,omitempty"`
+	Binary    bool   `json:"binary,omitempty"`
+}
+
 // Errors a provider's Merge wraps, so callers can tell a stale head or a PR
 // that can't merge from a transport failure without parsing forge text.
 var (
@@ -266,6 +278,14 @@ type GitProvider interface {
 	// ErrPRHeadMoved, when the PR head is no longer req.HeadSHA, and wrap
 	// ErrPRNotMergeable when the forge refuses the merge itself.
 	Merge(ctx context.Context, target PRTarget, token string, req PRMergeRequest) (PRMergeResult, error)
+
+	// FetchPRFiles returns the files changed by the PR along with their unified
+	// diff patches for API-first (-fast) review mode and sparse checkouts.
+	FetchPRFiles(ctx context.Context, target PRTarget, token string) ([]PRFileDiff, error)
+
+	// FetchFileContent reads a single file at ref (commit SHA or branch) directly
+	// from the forge API for API-first (-fast) review mode.
+	FetchFileContent(ctx context.Context, target PRTarget, token, ref, filePath string) ([]byte, error)
 }
 
 var defaultProviders = []GitProvider{
@@ -449,6 +469,154 @@ func (a forgeAPI) linkPages(ctx context.Context, path string) ([]json.RawMessage
 	return all, nil
 }
 
+func (a forgeAPI) rawGet(ctx context.Context, path string) ([]byte, error) {
+	resp, err := a.request(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		msg := strings.TrimSpace(string(b))
+		if a.message != nil {
+			if m := a.message(b); m != "" {
+				msg = m
+			}
+		}
+		return nil, fmt.Errorf("%s: GET %s: %s: %s", a.name, path, resp.Status, msg)
+	}
+	return b, nil
+}
+
+func escapePathSegments(p string) string {
+	p = strings.TrimPrefix(strings.ReplaceAll(p, "\\", "/"), "/")
+	parts := strings.Split(p, "/")
+	for i, seg := range parts {
+		parts[i] = url.PathEscape(seg)
+	}
+	return strings.Join(parts, "/")
+}
+
+func normalizePRStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "added", "new", "a":
+		return "A"
+	case "removed", "deleted", "d":
+		return "D"
+	case "renamed", "r":
+		return "R"
+	default:
+		return "M"
+	}
+}
+
+func ensureUnifiedDiffHeaders(path, oldPath, status, patch string) string {
+	patch = strings.TrimSpace(patch)
+	if patch == "" {
+		return ""
+	}
+	if strings.HasPrefix(patch, "diff --git ") || strings.HasPrefix(patch, "--- ") {
+		return patch + "\n"
+	}
+	aPath := "a/" + path
+	bPath := "b/" + path
+	if oldPath != "" {
+		aPath = "a/" + oldPath
+	}
+	switch status {
+	case "A":
+		aPath = "/dev/null"
+	case "D":
+		bPath = "/dev/null"
+	}
+	return fmt.Sprintf("diff --git a/%s b/%s\n--- %s\n+++ %s\n%s\n", path, path, aPath, bPath, patch)
+}
+
+func countPatchChanges(patch string) (adds, dels int) {
+	for _, line := range strings.Split(patch, "\n") {
+		if strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") {
+			continue
+		}
+		if strings.HasPrefix(line, "+") {
+			adds++
+		} else if strings.HasPrefix(line, "-") {
+			dels++
+		}
+	}
+	return adds, dels
+}
+
+// parseUnifiedDiffFiles splits a multi-file `git diff` payload into per-file
+// PRFileDiff records (used by Bitbucket and as a fallback for Gitea).
+func parseUnifiedDiffFiles(raw string) []PRFileDiff {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(raw, "\n")
+	var out []PRFileDiff
+	var cur *PRFileDiff
+	var buf strings.Builder
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		cur.Patch = buf.String()
+		cur.Additions, cur.Deletions = countPatchChanges(cur.Patch)
+		if cur.Path != "" {
+			out = append(out, *cur)
+		}
+		cur = nil
+		buf.Reset()
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "diff --git ") {
+			flush()
+			cur = &PRFileDiff{Status: "M"}
+			rest := strings.TrimPrefix(line, "diff --git ")
+			if a, b, ok := strings.Cut(rest, " b/"); ok {
+				cur.OldPath = strings.TrimPrefix(strings.Trim(a, `"`), "a/")
+				cur.Path = strings.Trim(b, `"`)
+				if cur.OldPath == cur.Path {
+					cur.OldPath = ""
+				}
+			}
+			buf.WriteString(line)
+			buf.WriteByte('\n')
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "new file mode "):
+			cur.Status = "A"
+		case strings.HasPrefix(line, "deleted file mode "):
+			cur.Status = "D"
+		case strings.HasPrefix(line, "rename from "):
+			cur.Status = "R"
+			cur.OldPath = strings.TrimPrefix(line, "rename from ")
+		case strings.HasPrefix(line, "rename to "):
+			cur.Status = "R"
+			cur.Path = strings.TrimPrefix(line, "rename to ")
+		case strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, "GIT binary patch"):
+			cur.Binary = true
+		case strings.HasPrefix(line, "+++ b/"):
+			if cur.Path == "" {
+				cur.Path = strings.TrimPrefix(line, "+++ b/")
+			}
+		case strings.HasPrefix(line, "--- a/"):
+			if cur.Path == "" && cur.Status == "D" {
+				cur.Path = strings.TrimPrefix(line, "--- a/")
+			}
+		}
+		buf.WriteString(line)
+		buf.WriteByte('\n')
+	}
+	flush()
+	return out
+}
+
 // ---------------------------------------------------------------- GitHub
 
 const githubAPIBase = "https://api.github.com"
@@ -556,6 +724,14 @@ func (g *GitHubProvider) MergeStatus(ctx context.Context, target PRTarget, token
 
 func (g *GitHubProvider) Merge(ctx context.Context, target PRTarget, token string, req PRMergeRequest) (PRMergeResult, error) {
 	return mergePR(ctx, target.Owner, target.Repo, target.Number, token, req)
+}
+
+func (g *GitHubProvider) FetchPRFiles(ctx context.Context, target PRTarget, token string) ([]PRFileDiff, error) {
+	return fetchGitHubPRFiles(ctx, target.Owner, target.Repo, target.Number, token)
+}
+
+func (g *GitHubProvider) FetchFileContent(ctx context.Context, target PRTarget, token, ref, filePath string) ([]byte, error) {
+	return fetchGitHubFileContent(ctx, target.Owner, target.Repo, token, ref, filePath)
 }
 
 // resolveGitHubToken looks for a token in order: the explicit px0 setting
@@ -1097,6 +1273,50 @@ func mergePR(ctx context.Context, owner, repo string, num int, token string, req
 	return PRMergeResult{}, fmt.Errorf("github: merge PR #%d: %s: %s", num, resp.Status, strings.TrimSpace(string(b)))
 }
 
+func fetchGitHubPRFiles(ctx context.Context, owner, repo string, num int, token string) ([]PRFileDiff, error) {
+	a := githubAPI(token)
+	raw, err := a.linkPages(ctx, fmt.Sprintf("/repos/%s/%s/pulls/%d/files?per_page=100", owner, repo, num))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PRFileDiff, 0, len(raw))
+	for _, r := range raw {
+		var f struct {
+			Filename         string `json:"filename"`
+			PreviousFilename string `json:"previous_filename"`
+			Status           string `json:"status"`
+			Additions        int    `json:"additions"`
+			Deletions        int    `json:"deletions"`
+			Patch            string `json:"patch"`
+		}
+		if json.Unmarshal(r, &f) != nil || f.Filename == "" {
+			continue
+		}
+		st := normalizePRStatus(f.Status)
+		patch := ensureUnifiedDiffHeaders(f.Filename, f.PreviousFilename, st, f.Patch)
+		out = append(out, PRFileDiff{
+			Path:      f.Filename,
+			OldPath:   f.PreviousFilename,
+			Status:    st,
+			Additions: f.Additions,
+			Deletions: f.Deletions,
+			Patch:     patch,
+			Binary:    f.Patch == "" && f.Additions == 0 && f.Deletions == 0,
+		})
+	}
+	return out, nil
+}
+
+func fetchGitHubFileContent(ctx context.Context, owner, repo, token, ref, filePath string) ([]byte, error) {
+	a := githubAPI(token)
+	a.accept = "application/vnd.github.raw+json"
+	p := fmt.Sprintf("/repos/%s/%s/contents/%s", owner, repo, escapePathSegments(filePath))
+	if ref != "" {
+		p += "?ref=" + url.QueryEscape(ref)
+	}
+	return a.rawGet(ctx, p)
+}
+
 // ---------------------------------------------------------------- GitLab
 
 // gitlabAPIBase is the API root for a host; a variable so tests can point it
@@ -1581,6 +1801,67 @@ func (g *GitLabProvider) ReplyToReviewComment(ctx context.Context, t PRTarget, t
 func (g *GitLabProvider) ResolveReviewThread(ctx context.Context, t PRTarget, token, threadID string, resolved bool) error {
 	_, err := gitlabDo(ctx, http.MethodPut, t, gitlabMRPath(t)+"/discussions/"+url.PathEscape(threadID), token, map[string]bool{"resolved": resolved}, nil)
 	return err
+}
+
+func (g *GitLabProvider) FetchPRFiles(ctx context.Context, t PRTarget, token string) ([]PRFileDiff, error) {
+	raw, err := gitlabAPI(t, token).linkPages(ctx, gitlabMRPath(t)+"/diffs?per_page=100")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PRFileDiff, 0, len(raw))
+	for _, r := range raw {
+		var d struct {
+			OldPath     string `json:"old_path"`
+			NewPath     string `json:"new_path"`
+			NewFile     bool   `json:"new_file"`
+			RenamedFile bool   `json:"renamed_file"`
+			DeletedFile bool   `json:"deleted_file"`
+			Diff        string `json:"diff"`
+		}
+		if json.Unmarshal(r, &d) != nil {
+			continue
+		}
+		path := d.NewPath
+		if path == "" {
+			path = d.OldPath
+		}
+		if path == "" {
+			continue
+		}
+		st := "M"
+		oldPath := ""
+		switch {
+		case d.NewFile:
+			st = "A"
+		case d.DeletedFile:
+			st = "D"
+		case d.RenamedFile:
+			st = "R"
+			oldPath = d.OldPath
+		}
+		patch := ensureUnifiedDiffHeaders(path, oldPath, st, d.Diff)
+		adds, dels := countPatchChanges(patch)
+		out = append(out, PRFileDiff{
+			Path:      path,
+			OldPath:   oldPath,
+			Status:    st,
+			Additions: adds,
+			Deletions: dels,
+			Patch:     patch,
+			Binary:    strings.TrimSpace(d.Diff) == "" || strings.Contains(d.Diff, "Binary files "),
+		})
+	}
+	return out, nil
+}
+
+func (g *GitLabProvider) FetchFileContent(ctx context.Context, t PRTarget, token, ref, filePath string) ([]byte, error) {
+	a := gitlabAPI(t, token)
+	a.accept = "*/*"
+	p := fmt.Sprintf("/projects/%s/repository/files/%s/raw", gitlabProject(t), url.PathEscape(strings.TrimPrefix(filePath, "/")))
+	if ref != "" {
+		p += "?ref=" + url.QueryEscape(ref)
+	}
+	return a.rawGet(ctx, p)
 }
 
 // gitlabMergeState maps GitLab's detailed_merge_status (15.6+), or the older
@@ -2101,6 +2382,73 @@ func (g *GiteaProvider) ReplyToReviewComment(ctx context.Context, t PRTarget, to
 
 func (g *GiteaProvider) ResolveReviewThread(ctx context.Context, t PRTarget, token, threadID string, resolved bool) error {
 	return ErrResolveUnsupported
+}
+
+func (g *GiteaProvider) FetchPRFiles(ctx context.Context, t PRTarget, token string) ([]PRFileDiff, error) {
+	a := giteaAPI(t, token)
+	raw, err := a.linkPages(ctx, giteaPRPath(t)+"/files?limit=100")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PRFileDiff, 0, len(raw))
+	missingPatch := false
+	for _, r := range raw {
+		var f struct {
+			Filename         string `json:"filename"`
+			PreviousFilename string `json:"previous_filename"`
+			Status           string `json:"status"`
+			Additions        int    `json:"additions"`
+			Deletions        int    `json:"deletions"`
+			Patch            string `json:"patch"`
+		}
+		if json.Unmarshal(r, &f) != nil || f.Filename == "" {
+			continue
+		}
+		st := normalizePRStatus(f.Status)
+		patch := ensureUnifiedDiffHeaders(f.Filename, f.PreviousFilename, st, f.Patch)
+		if patch == "" && (f.Additions > 0 || f.Deletions > 0) {
+			missingPatch = true
+		}
+		out = append(out, PRFileDiff{
+			Path:      f.Filename,
+			OldPath:   f.PreviousFilename,
+			Status:    st,
+			Additions: f.Additions,
+			Deletions: f.Deletions,
+			Patch:     patch,
+			Binary:    f.Patch == "" && f.Additions == 0 && f.Deletions == 0,
+		})
+	}
+	if missingPatch {
+		// Older Gitea instances omit patch from /files; fall back to the full .diff endpoint.
+		aRaw := giteaAPI(t, token)
+		aRaw.accept = "text/plain"
+		if diffBytes, err := aRaw.rawGet(ctx, giteaPRPath(t)+".diff"); err == nil {
+			byPath := map[string]PRFileDiff{}
+			for _, df := range parseUnifiedDiffFiles(string(diffBytes)) {
+				byPath[df.Path] = df
+			}
+			for i := range out {
+				if out[i].Patch == "" {
+					if df, ok := byPath[out[i].Path]; ok {
+						out[i].Patch = df.Patch
+						out[i].Binary = df.Binary
+					}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func (g *GiteaProvider) FetchFileContent(ctx context.Context, t PRTarget, token, ref, filePath string) ([]byte, error) {
+	a := giteaAPI(t, token)
+	a.accept = "*/*"
+	p := fmt.Sprintf("/repos/%s/%s/raw/%s", url.PathEscape(t.Owner), url.PathEscape(t.Repo), escapePathSegments(filePath))
+	if ref != "" {
+		p += "?ref=" + url.QueryEscape(ref)
+	}
+	return a.rawGet(ctx, p)
 }
 
 func giteaMergeState(pr giteaPR) (string, string) {
@@ -2644,6 +2992,26 @@ func (b *BitbucketProvider) ResolveReviewThread(ctx context.Context, t PRTarget,
 	}
 	_, err := bitbucketAPI(token).do(ctx, method, bitbucketPRPath(t)+"/comments/"+url.PathEscape(threadID)+"/resolve", nil, nil)
 	return err
+}
+
+func (b *BitbucketProvider) FetchPRFiles(ctx context.Context, t PRTarget, token string) ([]PRFileDiff, error) {
+	a := bitbucketAPI(token)
+	a.accept = "text/plain"
+	raw, err := a.rawGet(ctx, bitbucketPRPath(t)+"/diff")
+	if err != nil {
+		return nil, err
+	}
+	return parseUnifiedDiffFiles(string(raw)), nil
+}
+
+func (b *BitbucketProvider) FetchFileContent(ctx context.Context, t PRTarget, token, ref, filePath string) ([]byte, error) {
+	a := bitbucketAPI(token)
+	a.accept = "*/*"
+	if ref == "" {
+		ref = "HEAD"
+	}
+	p := fmt.Sprintf("/repositories/%s/%s/src/%s/%s", url.PathEscape(t.Owner), url.PathEscape(t.Repo), url.PathEscape(ref), escapePathSegments(filePath))
+	return a.rawGet(ctx, p)
 }
 
 // bitbucketStrategies maps px0's merge methods onto Bitbucket's strategies,

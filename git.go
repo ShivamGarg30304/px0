@@ -67,7 +67,7 @@ func gitProbe(root string) gitInfo {
 			}
 		}
 		if err == nil {
-			top := strings.TrimSpace(string(out))
+			top := filepath.Clean(strings.TrimSpace(string(out)))
 			gd := filepath.Join(top, ".git")
 			var gdCmd *exec.Cmd
 			if safeDir {

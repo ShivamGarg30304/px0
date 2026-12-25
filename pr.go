@@ -56,8 +56,76 @@ type prSession struct {
 
 	scopeDir string // temp dir holding the diff files handed to threads; removed in Close
 
+	fastMode   bool
+	sparseMode bool
+	fastFiles  map[string]PRFileDiff // slash path -> API file diff (fast mode only)
+	fastOrder  []PRFileDiff
+	fastCache  map[string][]byte // "ref\x00path" -> raw file content (fast mode only)
+
 	comments []prComment
 	nextID   int64
+}
+
+func (p *prSession) IsFast() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.fastMode
+}
+
+func (p *prSession) FastFiles() []PRFileDiff {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]PRFileDiff, len(p.fastOrder))
+	copy(out, p.fastOrder)
+	return out
+}
+
+func (p *prSession) FastDiff(rel string) (PRFileDiff, bool) {
+	if p == nil {
+		return PRFileDiff{}, false
+	}
+	rel = strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "/")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d, ok := p.fastFiles[rel]
+	return d, ok
+}
+
+func (p *prSession) FastFileContent(ctx context.Context, rel string) ([]byte, error) {
+	rel = strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "/")
+	p.mu.Lock()
+	ref := p.meta.HeadSHA
+	if ref == "" {
+		ref = p.meta.HeadRef
+	}
+	key := ref + "\x00" + rel
+	if cached, ok := p.fastCache[key]; ok {
+		p.mu.Unlock()
+		return cached, nil
+	}
+	provider, target, token := p.provider, p.target, p.token
+	p.mu.Unlock()
+
+	data, err := provider.FetchFileContent(ctx, target, token, ref, rel)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	if p.fastCache == nil {
+		p.fastCache = map[string][]byte{}
+	}
+	if len(p.fastCache) >= 64 {
+		p.fastCache = map[string][]byte{}
+	}
+	p.fastCache[key] = data
+	p.mu.Unlock()
+	return data, nil
 }
 
 // remoteHead returns the commit the PR's branch is at on the remote, as far as
@@ -174,12 +242,76 @@ func fetchPRBase(worktree, srcRepo, srcRemote string, fg forgeGit, baseRef strin
 	return err.Error()
 }
 
+// checkoutOpts configures optional checkout optimizations (sparse worktrees, etc.).
+type checkoutOpts struct {
+	Sparse bool
+}
+
+// openFastPR initializes an API-first PR review session in under a second with
+// zero git clone or worktree creation. Diffs and file contents are served from
+// the forge API until the user optionally upgrades to a local checkout.
+func openFastPR(ctx context.Context, provider GitProvider, target PRTarget, onProgress func(string)) (*prSession, error) {
+	cfg := settings.Read()
+	token, tokenSource := provider.ResolveToken(cfg, target)
+	if onProgress != nil {
+		onProgress(fmt.Sprintf("Fetching PR #%d metadata from %s (fast mode)...", target.Number, provider.Name()))
+	}
+	meta, err := provider.FetchPR(ctx, target, token)
+	if err != nil {
+		return nil, err
+	}
+	if onProgress != nil {
+		onProgress(fmt.Sprintf("Fetching PR #%d changed files...", target.Number))
+	}
+	diffs, err := provider.FetchPRFiles(ctx, target, token)
+	if err != nil {
+		return nil, err
+	}
+	tmp, err := os.MkdirTemp("", "px0-pr-fast-*")
+	if err != nil {
+		return nil, err
+	}
+	if resolved, err := filepath.EvalSymlinks(tmp); err == nil {
+		tmp = resolved
+	}
+	fastMap := make(map[string]PRFileDiff, len(diffs))
+	for _, d := range diffs {
+		p := strings.TrimPrefix(strings.ReplaceAll(d.Path, "\\", "/"), "/")
+		if p == "" {
+			continue
+		}
+		d.Path = p
+		fastMap[p] = d
+	}
+	writeAccess := provider.CheckPushAccess(ctx, target, token)
+	return &prSession{
+		provider:    provider,
+		target:      target,
+		meta:        meta,
+		token:       token,
+		tokenSource: tokenSource,
+		writeAccess: writeAccess,
+		diffBase:    meta.BaseRef,
+		worktree:    tmp,
+		fastMode:    true,
+		fastFiles:   fastMap,
+		fastOrder:   diffs,
+		fastCache:   map[string][]byte{},
+	}, nil
+}
+
 // checkoutPR fetches a PR's head ref and checks it out into a system temp
 // directory: a git worktree of cwd's origin when cwd is already a clone of
 // the same repo (the common case -- opened inside the repo), or a shallow
 // single-branch clone of the PR head otherwise (a bare URL opened from an
 // unrelated directory).
 func checkoutPR(ctx context.Context, provider GitProvider, target PRTarget, cwd string, onProgress func(string)) (*prSession, error) {
+	cfg := settings.Read()
+	sparse := cfg.PRSparseCheckout != nil && *cfg.PRSparseCheckout
+	return checkoutPRWithOpts(ctx, provider, target, cwd, checkoutOpts{Sparse: sparse}, onProgress)
+}
+
+func checkoutPRWithOpts(ctx context.Context, provider GitProvider, target PRTarget, cwd string, opts checkoutOpts, onProgress func(string)) (*prSession, error) {
 	cfg := settings.Read()
 	token, tokenSource := provider.ResolveToken(cfg, target)
 
@@ -207,7 +339,41 @@ func checkoutPR(ctx context.Context, provider GitProvider, target PRTarget, cwd 
 	srcRepo, srcRemote := findPRRemote(cwd, target.Owner, target.Repo)
 	fg := newForgeGit(provider, target, token)
 
+	// When no local clone was found for a forge that publishes PR head refs,
+	// reuse (or populate once) the persistent blobless cache under
+	// ~/.px0/repos/<owner>/<repo> so subsequent PRs open in seconds.
+	if srcRepo == "" && fg.HeadRef != "" && target.Owner != "" && target.Repo != "" {
+		repoSlug := target.Owner + "/" + target.Repo
+		if cached, ok := ensureManagedClone(ctx, provider, target, token, onProgress); ok {
+			srcRepo, srcRemote = findPRRemote(cached, target.Owner, target.Repo)
+			if srcRepo != "" {
+				st := &wbStore{path: workbenchStorePath()}
+				_ = st.Update(func(f *wbFile) {
+					if f.Clones == nil {
+						f.Clones = map[string]string{}
+					}
+					if f.Clones[repoKey(repoSlug)] == "" {
+						f.Clones[repoKey(repoSlug)] = srcRepo
+					}
+				})
+			}
+		}
+	}
+
+	var sparsePaths []string
+	if opts.Sparse {
+		if diffs, err := provider.FetchPRFiles(ctx, target, token); err == nil && len(diffs) > 0 {
+			for _, d := range diffs {
+				p := strings.TrimPrefix(strings.ReplaceAll(d.Path, "\\", "/"), "/")
+				if p != "" {
+					sparsePaths = append(sparsePaths, p)
+				}
+			}
+		}
+	}
+
 	num := target.Number
+	usedSparse := false
 	if srcRepo != "" && fg.HeadRef != "" {
 		if onProgress != nil {
 			onProgress(fmt.Sprintf("Fetching PR #%d head and preparing worktree...", num))
@@ -217,10 +383,26 @@ func checkoutPR(ctx context.Context, provider GitProvider, target PRTarget, cwd 
 			cleanup()
 			return nil, fmt.Errorf("git fetch PR head: %w: %s", err, fg.Auth.redact(strings.TrimSpace(string(out))))
 		}
-		// A partial clone (the workbench's own) fetches file contents here.
-		if out, err := gitLocalThenToken(fg.Auth, "-C", srcRepo, "worktree", "add", "--detach", tmp, fmt.Sprintf("refs/px0/pr/%d", num)); err != nil {
-			cleanup()
-			return nil, fmt.Errorf("git worktree add: %w: %s", err, fg.Auth.redact(strings.TrimSpace(string(out))))
+		if len(sparsePaths) > 0 {
+			if out, err := gitLocalThenToken(fg.Auth, "-C", srcRepo, "worktree", "add", "--no-checkout", "--detach", tmp, fmt.Sprintf("refs/px0/pr/%d", num)); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("git worktree add: %w: %s", err, fg.Auth.redact(strings.TrimSpace(string(out))))
+			}
+			if applySparseCheckout(fg.Auth, tmp, sparsePaths) == nil {
+				usedSparse = true
+			} else {
+				// Fall back to regular checkout if git version lacks sparse-checkout support.
+				if out, err := gitLocalThenToken(fg.Auth, "-C", tmp, "checkout", "--force", "HEAD"); err != nil {
+					cleanup()
+					return nil, fmt.Errorf("git checkout: %w: %s", err, fg.Auth.redact(strings.TrimSpace(string(out))))
+				}
+			}
+		} else {
+			// A partial clone (the workbench's own) fetches file contents here.
+			if out, err := gitLocalThenToken(fg.Auth, "-C", srcRepo, "worktree", "add", "--detach", tmp, fmt.Sprintf("refs/px0/pr/%d", num)); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("git worktree add: %w: %s", err, fg.Auth.redact(strings.TrimSpace(string(out))))
+			}
 		}
 	} else {
 		// No local clone, or a forge with no PR head ref: clone the head
@@ -233,9 +415,22 @@ func checkoutPR(ctx context.Context, provider GitProvider, target PRTarget, cwd 
 		if cloneURL == "" {
 			cloneURL = fg.CloneURL
 		}
-		if out, err := gitAuthCmd(fg.Auth, "clone", "--filter=blob:none", "--branch", meta.HeadRef, "--single-branch", cloneURL, tmp).CombinedOutput(); err != nil {
-			cleanup()
-			return nil, fmt.Errorf("git clone PR head: %w: %s", err, fg.Auth.redact(strings.TrimSpace(string(out))))
+		if len(sparsePaths) > 0 {
+			if out, err := gitAuthCmd(fg.Auth, "clone", "--filter=blob:none", "--no-checkout", "--branch", meta.HeadRef, "--single-branch", cloneURL, tmp).CombinedOutput(); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("git clone PR head: %w: %s", err, fg.Auth.redact(strings.TrimSpace(string(out))))
+			}
+			if applySparseCheckout(fg.Auth, tmp, sparsePaths) == nil {
+				usedSparse = true
+			} else if out, err := gitAuthCmd(fg.Auth, "-C", tmp, "checkout", "--force", "HEAD").CombinedOutput(); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("git checkout: %w: %s", err, fg.Auth.redact(strings.TrimSpace(string(out))))
+			}
+		} else {
+			if out, err := gitAuthCmd(fg.Auth, "clone", "--filter=blob:none", "--branch", meta.HeadRef, "--single-branch", cloneURL, tmp).CombinedOutput(); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("git clone PR head: %w: %s", err, fg.Auth.redact(strings.TrimSpace(string(out))))
+			}
 		}
 	}
 
@@ -255,7 +450,60 @@ func checkoutPR(ctx context.Context, provider GitProvider, target PRTarget, cwd 
 		worktree:        tmp,
 		srcRepo:         srcRepo,
 		srcRemote:       srcRemote,
+		sparseMode:      usedSparse,
 	}, nil
+}
+
+// applySparseCheckout configures non-cone sparse checkout for the exact PR paths
+// and materializes only those files into dir.
+func applySparseCheckout(auth gitAuth, dir string, paths []string) error {
+	if _, err := gitLocalThenToken(auth, "-C", dir, "sparse-checkout", "init", "--no-cone"); err != nil {
+		return err
+	}
+	args := append([]string{"-C", dir, "sparse-checkout", "set", "--"}, paths...)
+	if _, err := gitLocalThenToken(auth, args...); err != nil {
+		return err
+	}
+	_, err := gitLocalThenToken(auth, "-C", dir, "checkout", "--force", "HEAD")
+	return err
+}
+
+// ensureManagedClone reuses or creates the persistent blobless --no-checkout
+// clone at ~/.px0/repos/<owner>/<repo> so standalone CLI `px0 <pr-url>` calls
+// avoid re-cloning multi-gigabyte repositories on every invocation.
+func ensureManagedClone(ctx context.Context, provider GitProvider, target PRTarget, token string, onProgress func(string)) (string, bool) {
+	repo := target.Owner + "/" + target.Repo
+	dest := managedCloneDir(repo)
+	if top := cloneOf(dest, repo); top != "" {
+		return top, true
+	}
+	mu, _ := cloneLocks.LoadOrStore(repoKey(repo), &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	defer mu.(*sync.Mutex).Unlock()
+	if top := cloneOf(dest, repo); top != "" {
+		return top, true
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return "", false
+	}
+	tmp, err := os.MkdirTemp(filepath.Dir(dest), "."+filepath.Base(dest)+"-*")
+	if err != nil {
+		return "", false
+	}
+	defer os.RemoveAll(tmp)
+	if onProgress != nil {
+		onProgress(fmt.Sprintf("Caching %s metadata into %s (once; future PRs reuse it)...", repo, tildePath(dest)))
+	}
+	auth := provider.GitAuth(target, token)
+	cmd := gitAuthCmd(auth, "clone", "--filter=blob:none", "--no-checkout", provider.CloneURL(target), tmp)
+	if _, err := runCtx(ctx, cmd); err != nil {
+		return "", false
+	}
+	os.RemoveAll(dest)
+	if err := os.Rename(tmp, dest); err != nil {
+		return "", false
+	}
+	return dest, true
 }
 
 func (p *prSession) Root() string { return p.worktree }
@@ -372,6 +620,11 @@ func httpsRemoteURL(raw string) string {
 func gitAuthCmd(auth gitAuth, args ...string) *exec.Cmd {
 	cmd := exec.Command("git", args...)
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	// Skip downloading multi-gigabyte Git LFS assets on checkout/worktree add
+	// unless the user explicitly opts in via settings (git.lfsSmudge).
+	if cfg := settings.Read(); cfg.GitLFSSmudge == nil || !*cfg.GitLFSSmudge {
+		env = append(env, "GIT_LFS_SKIP_SMUDGE=1")
+	}
 	if auth.Header != "" {
 		env = append(env,
 			"GIT_CONFIG_COUNT=1",
@@ -662,7 +915,190 @@ func (p *prSession) metaMap(files map[string]string) map[string]any {
 		"headSHA":         p.meta.HeadSHA,
 		"url":             p.target.URL,
 		"files":           files,
+		"fastMode":        p.fastMode,
+		"sparseMode":      p.sparseMode,
+		"localRepo":       p.srcRepo,
 	}
+}
+
+// UpgradeToLocal converts an API-first (-fast) PR session into a real local
+// worktree in place without restarting the server or losing draft comments.
+func (p *prSession) UpgradeToLocal(ctx context.Context, repoPath string, sparse bool, onProgress func(string)) error {
+	p.mu.Lock()
+	if !p.fastMode {
+		p.mu.Unlock()
+		return nil
+	}
+	provider, target := p.provider, p.target
+	oldDir := p.worktree
+	p.mu.Unlock()
+
+	cloneDir := "."
+	if strings.TrimSpace(repoPath) != "" {
+		cwd, _ := os.Getwd()
+		expanded, err := expandPath(repoPath, cwd)
+		if err != nil {
+			return err
+		}
+		top := cloneOf(expanded, target.Owner+"/"+target.Repo)
+		if top == "" {
+			return fmt.Errorf("%s is not a clone of %s/%s", expanded, target.Owner, target.Repo)
+		}
+		cloneDir = top
+		rememberLocalClone(target.Owner+"/"+target.Repo, top)
+	} else {
+		st := &wbStore{path: workbenchStorePath()}
+		if known := knownClone(st.Load(), target.Owner+"/"+target.Repo); known != "" {
+			cloneDir = known
+		}
+	}
+
+	upgraded, err := checkoutPRWithOpts(ctx, provider, target, cloneDir, checkoutOpts{Sparse: sparse}, onProgress)
+	if err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	p.worktree = upgraded.worktree
+	p.srcRepo = upgraded.srcRepo
+	p.srcRemote = upgraded.srcRemote
+	p.diffBase = upgraded.diffBase
+	p.diffBaseWarning = upgraded.diffBaseWarning
+	p.meta = upgraded.meta
+	p.writeAccess = upgraded.writeAccess
+	p.sparseMode = upgraded.sparseMode
+	p.fastMode = false
+	p.fastFiles = nil
+	p.fastOrder = nil
+	p.fastCache = nil
+	p.mu.Unlock()
+
+	if oldDir != "" && oldDir != upgraded.worktree {
+		_ = os.RemoveAll(oldDir)
+	}
+	return nil
+}
+
+// rememberLocalClone records owner/repo -> dir in workbench.json so future
+// `px0 <pr-url>` invocations reuse the same local clone automatically.
+func rememberLocalClone(repo, dir string) {
+	if repo == "" || dir == "" {
+		return
+	}
+	st := &wbStore{path: workbenchStorePath()}
+	_ = st.Update(func(f *wbFile) {
+		if f.Clones == nil {
+			f.Clones = map[string]string{}
+		}
+		f.Clones[repoKey(repo)] = dir
+	})
+}
+
+// handlePRCheckoutLocal upgrades an active API-first (-fast) PR session to a
+// full local worktree in place, re-indexing the workspace on the real checkout.
+func (s *Server) handlePRCheckoutLocal(w http.ResponseWriter, r *http.Request) {
+	if !s.prOrFail(w) || !localPost(w, r) {
+		return
+	}
+	var body struct {
+		RepoPath string `json:"repoPath"`
+		Sparse   bool   `json:"sparse"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body)
+	if !s.pr.IsFast() {
+		writeJSON(w, map[string]any{"ok": true, "fastMode": false, "root": s.pr.Root()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+	if err := s.pr.UpgradeToLocal(ctx, body.RepoPath, body.Sparse, nil); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	newRoot := s.pr.Root()
+	s.ix.SwitchRoot(newRoot)
+	s.setPRRefs(s.pr.diffBase, s.pr.meta.HeadSHA)
+	s.ix.SetDiffBase(s.pr.diffBase)
+	s.ix.SetPRHead(s.pr.meta.HeadSHA)
+	s.ix.SetPushedHead(s.pr.meta.HeadSHA)
+	s.ix.Build()
+	if s.gitWatcher != nil {
+		s.gitWatcher.Trigger()
+	}
+	writeJSON(w, map[string]any{
+		"ok":         true,
+		"fastMode":   false,
+		"root":       newRoot,
+		"localRepo":  s.pr.srcRepo,
+		"sparseMode": s.pr.sparseMode,
+	})
+}
+
+// parsePatchGutter extracts added, modified, and deleted new-file line numbers
+// from a unified diff patch for gutter markers in fast (API-first) PR mode.
+func parsePatchGutter(patch string) (added, modified, deleted []int) {
+	if patch == "" {
+		return nil, nil, nil
+	}
+	lines := strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n")
+	newLine := 0
+	inHunk := false
+	for i := 0; i < len(lines); i++ {
+		l := lines[i]
+		if strings.HasPrefix(l, "@@ ") {
+			inHunk = true
+			if idx := strings.Index(l, "+"); idx >= 0 {
+				rest := l[idx+1:]
+				end := strings.IndexAny(rest, ", ")
+				if end > 0 {
+					rest = rest[:end]
+				}
+				if n, err := strconv.Atoi(rest); err == nil {
+					newLine = n
+				}
+			}
+			continue
+		}
+		if !inHunk || strings.HasPrefix(l, "---") || strings.HasPrefix(l, "+++") || strings.HasPrefix(l, "diff --git ") {
+			continue
+		}
+		if strings.HasPrefix(l, "-") {
+			delCount := 0
+			for i < len(lines) && strings.HasPrefix(lines[i], "-") && !strings.HasPrefix(lines[i], "---") {
+				delCount++
+				i++
+			}
+			addStart := newLine
+			addCount := 0
+			for i < len(lines) && strings.HasPrefix(lines[i], "+") && !strings.HasPrefix(lines[i], "+++") {
+				addCount++
+				newLine++
+				i++
+			}
+			i-- // compensate for outer loop i++
+			if addCount == 0 {
+				pos := addStart
+				if pos < 1 {
+					pos = 1
+				}
+				deleted = append(deleted, pos)
+			} else {
+				for k := 0; k < addCount; k++ {
+					if k < delCount {
+						modified = append(modified, addStart+k)
+					} else {
+						added = append(added, addStart+k)
+					}
+				}
+			}
+		} else if strings.HasPrefix(l, "+") {
+			added = append(added, newLine)
+			newLine++
+		} else if strings.HasPrefix(l, " ") {
+			newLine++
+		}
+	}
+	return added, modified, deleted
 }
 
 func (s *Server) handlePRMeta(w http.ResponseWriter, r *http.Request) {

@@ -134,15 +134,20 @@ func TestExternalAllowlist(t *testing.T) {
 	m := newLSPManager(root, false)
 	s := NewServer(ix, m)
 
-	if _, _, ok := s.resolvePath("/etc/passwd"); ok {
+	outsideDir := t.TempDir()
+	forbidden := filepath.Join(outsideDir, "secret.txt")
+	allowed := filepath.Join(outsideDir, "builder.go")
+	sibling := filepath.Join(outsideDir, "other.go")
+
+	if _, _, ok := s.resolvePath(forbidden); ok {
 		t.Error("resolvePath allowed an arbitrary absolute path")
 	}
-	m.allow("/usr/lib/go/src/strings/builder.go")
-	abs, _, ok := s.resolvePath("/usr/lib/go/src/strings/builder.go")
-	if !ok || abs != "/usr/lib/go/src/strings/builder.go" {
+	m.allow(allowed)
+	abs, _, ok := s.resolvePath(allowed)
+	if !ok || abs != allowed {
 		t.Errorf("resolvePath refused an allowlisted path: %q %v", abs, ok)
 	}
-	if _, _, ok := s.resolvePath("/usr/lib/go/src/strings/other.go"); ok {
+	if _, _, ok := s.resolvePath(sibling); ok {
 		t.Error("allowlisting one file allowed a sibling")
 	}
 	if _, _, ok := s.resolvePath("../../../etc/shadow"); ok {

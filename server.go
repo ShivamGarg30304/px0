@@ -242,6 +242,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc(s.routePath("/api/pr/comments/issue"), s.handlePRIssueCommentPost)
 	s.mux.HandleFunc(s.routePath("/api/pr/comments/review-reply"), s.handlePRReviewCommentReply)
 	s.mux.HandleFunc(s.routePath("/api/pr/comments/resolve"), s.handlePRReviewThreadResolve)
+	s.mux.HandleFunc(s.routePath("/api/pr/checkout-local"), s.handlePRCheckoutLocal)
 	s.mux.HandleFunc(s.routePath("/api/pr/merge-status"), s.handlePRMergeStatus)
 	s.mux.HandleFunc(s.routePath("/api/pr/merge"), s.handlePRMerge)
 	s.mux.HandleFunc(s.routePath("/api/pr/merge-message"), s.handlePRMergeMessage)
@@ -655,8 +656,12 @@ func (s *Server) SetPR(p *prSession) {
 		s.setPRRefs(diffBase, headSHA)
 		if s.ix != nil {
 			s.ix.SetDiffBase(diffBase)
-			s.ix.SetPRHead(headSHA)
-			s.ix.SetPushedHead(headSHA)
+			if p.IsFast() {
+				s.ix.LoadVirtualPRFiles(p.FastFiles())
+			} else {
+				s.ix.SetPRHead(headSHA)
+				s.ix.SetPushedHead(headSHA)
+			}
 		}
 		if s.gitWatcher != nil {
 			s.gitWatcher.Trigger()
@@ -953,7 +958,10 @@ func (s *Server) handleStatic(sub fs.FS, prefix string) http.Handler {
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	n, at, ms := s.ix.Stats()
 	inGit := gitAvailable(s.ix.Root())
-	if inGit && s.ix.Ready() {
+	if s.pr != nil && s.pr.IsFast() {
+		inGit = true
+	}
+	if inGit && s.ix.Ready() && (s.pr == nil || !s.pr.IsFast()) {
 		s.ix.mu.RLock()
 		noStatus := s.ix.gitStatusMap == nil
 		s.ix.mu.RUnlock()
@@ -1285,6 +1293,10 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "bad path")
 		return
 	}
+	if s.pr != nil && s.pr.IsFast() {
+		s.handleFastPRFile(w, r, rel)
+		return
+	}
 	st, err := os.Stat(abs)
 	if err != nil {
 		if os.IsNotExist(err) && gitAvailable(s.ix.Root()) {
@@ -1418,6 +1430,24 @@ func (s *Server) handleMarkdown(w http.ResponseWriter, r *http.Request) {
 		fail(w, 415, "not a Markdown file")
 		return
 	}
+	if s.pr != nil && s.pr.IsFast() {
+		data, err := s.pr.FastFileContent(r.Context(), rel)
+		if err != nil {
+			fail(w, 404, err.Error())
+			return
+		}
+		if len(data) > render.MaxMarkdownBytes {
+			fail(w, 413, "too large to preview")
+			return
+		}
+		out, err := render.RenderMarkdown(data)
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, map[string]any{"path": rel, "html": out})
+		return
+	}
 	st, err := os.Stat(abs)
 	if err != nil {
 		fail(w, 404, err.Error())
@@ -1455,6 +1485,25 @@ func (s *Server) handleTable(w http.ResponseWriter, r *http.Request) {
 	delim, ok := table.Delim(rel)
 	if !ok {
 		fail(w, 415, "not a CSV or TSV file")
+		return
+	}
+	if s.pr != nil && s.pr.IsFast() {
+		data, err := s.pr.FastFileContent(r.Context(), rel)
+		if err != nil {
+			fail(w, 404, err.Error())
+			return
+		}
+		res, err := table.Render(bytes.NewReader(data), int64(len(data)), delim)
+		if err != nil {
+			var pe *csv.ParseError
+			if errors.As(err, &pe) {
+				fail(w, 422, err.Error())
+				return
+			}
+			fail(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, res)
 		return
 	}
 	f, err := os.Open(abs)
@@ -1516,8 +1565,92 @@ func (s *Server) handleRaw(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "bad path")
 		return
 	}
+	if s.pr != nil && s.pr.IsFast() {
+		data, err := s.pr.FastFileContent(r.Context(), rel)
+		if err != nil {
+			fail(w, 404, err.Error())
+			return
+		}
+		setRawHeaders(w, rel)
+		_, _ = w.Write(data)
+		return
+	}
 	setRawHeaders(w, rel)
 	http.ServeFile(w, r, abs)
+}
+
+func (s *Server) handleFastPRFile(w http.ResponseWriter, r *http.Request, rel string) {
+	q := r.URL.Query()
+	fd, hasDiff := s.pr.FastDiff(rel)
+	if hasDiff && fd.Status == "D" {
+		d := render.NewDoc("", rel)
+		writeJSON(w, map[string]any{
+			"path": rel, "lang": d.Lang, "total": 0, "maxCols": 0,
+			"start": 0, "lines": []string{}, "size": 0,
+			"exact": true, "refine": false,
+			"markdown":      render.IsMarkdown(rel),
+			"table":         table.IsTable(rel),
+			"diffAvailable": fd.Patch != "",
+			"deleted":       true,
+			"lsp":           s.lspBrief(rel),
+		})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	data, err := s.pr.FastFileContent(ctx, rel)
+	if err != nil {
+		if hasDiff && fd.Patch != "" {
+			d := render.NewDoc("", rel)
+			writeJSON(w, map[string]any{
+				"path": rel, "lang": d.Lang, "total": 0, "maxCols": 0,
+				"start": 0, "lines": []string{}, "size": 0,
+				"exact": true, "refine": false,
+				"markdown":      render.IsMarkdown(rel),
+				"table":         table.IsTable(rel),
+				"diffAvailable": true,
+				"lsp":           s.lspBrief(rel),
+			})
+			return
+		}
+		fail(w, 404, err.Error())
+		return
+	}
+	if imageExt[strings.ToLower(filepath.Ext(rel))] {
+		writeJSON(w, map[string]any{"path": rel, "image": true, "size": len(data)})
+		return
+	}
+	d := render.NewDoc(string(data), rel)
+	start, _ := strconv.Atoi(q.Get("start"))
+	count, _ := strconv.Atoi(q.Get("count"))
+	if count <= 0 {
+		count = render.ChunkLines
+	}
+	if start < 0 {
+		start = 0
+	}
+	if start > d.Total {
+		start = d.Total
+	}
+	lines, exact := d.Lines(start, start+count)
+	resp := map[string]any{
+		"path": rel, "lang": d.Lang, "total": d.Total, "maxCols": d.MaxCols,
+		"start": start, "lines": lines, "size": len(data),
+		"exact": exact, "refine": false,
+		"markdown":      render.IsMarkdown(rel),
+		"table":         table.IsTable(rel),
+		"diffAvailable": hasDiff && fd.Patch != "",
+		"lsp":           s.lspBrief(rel),
+		"diagnostics":   []LSPDiagnostic{},
+	}
+	if q.Get("raw") == "1" {
+		rawLines := make([]string, len(lines))
+		for i := range lines {
+			rawLines[i] = d.Raw(start + i + 1)
+		}
+		resp["raw"] = rawLines
+	}
+	writeJSON(w, resp)
 }
 
 func isGitInternalPath(rel string) bool {
@@ -1661,6 +1794,25 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "bad path")
 		return
 	}
+	if s.pr != nil && s.pr.IsFast() {
+		fd, ok := s.pr.FastDiff(rel)
+		diff := ""
+		if ok {
+			diff = fd.Patch
+		}
+		hunks := render.HighlightDiff(rel, diff)
+		writeJSON(w, map[string]any{
+			"path":      rel,
+			"diff":      diff,
+			"hunks":     hunks,
+			"prDiff":    diff,
+			"yourDiff":  "",
+			"prHunks":   hunks,
+			"yourHunks": []render.DiffHunk{},
+			"available": diff != "",
+		})
+		return
+	}
 	// A ref names one local commit to read instead of the working tree: the
 	// diff that commit itself made to this file, frozen regardless of what has
 	// been edited since. Empty ref -> today's working-tree-vs-diffBase diff.
@@ -1722,7 +1874,11 @@ func (s *Server) handleGutter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var added, modified, deleted []int
-	if ref := r.URL.Query().Get("ref"); ref != "" {
+	if s.pr != nil && s.pr.IsFast() {
+		if fd, ok := s.pr.FastDiff(rel); ok {
+			added, modified, deleted = parsePatchGutter(fd.Patch)
+		}
+	} else if ref := r.URL.Query().Get("ref"); ref != "" {
 		added, modified, deleted = gitHunksCommit(s.ix.Root(), rel, ref)
 	} else {
 		added, modified, deleted = gitHunksAgainst(s.ix.Root(), rel, s.getDiffBase())

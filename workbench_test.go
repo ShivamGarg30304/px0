@@ -136,15 +136,17 @@ func TestWorkbenchBaseOf(t *testing.T) {
 
 func TestExpandPath(t *testing.T) {
 	home, _ := os.UserHomeDir()
+	base := filepath.Join(t.TempDir(), "base")
+	absOther := filepath.Join(t.TempDir(), "abs", "x")
 	cases := map[string]string{
-		"":       "/base",
-		"sub/":   "/base/sub",
-		"/abs/x": "/abs/x",
+		"":       base,
+		"sub/":   filepath.Join(base, "sub"),
+		absOther: absOther,
 		"~":      home,
 		"~/code": filepath.Join(home, "code"),
 	}
 	for in, want := range cases {
-		got, err := expandPath(in, "/base")
+		got, err := expandPath(in, base)
 		if err != nil || got != want {
 			t.Errorf("%q: got %q (%v), want %q", in, got, err, want)
 		}
@@ -280,7 +282,8 @@ func TestWorkbenchRunsChildThroughProxy(t *testing.T) {
 		json.NewDecoder(resp.Body).Decode(&m)
 		return m
 	}
-	opened := post("/base/api/wb/open", `{"target":"`+ws+`"}`)
+	openBody, _ := json.Marshal(map[string]any{"target": ws})
+	opened := post("/base/api/wb/open", string(openBody))
 	id, _ := opened["id"].(string)
 	if id == "" || opened["href"] != "/base/w/"+id+"/" {
 		t.Fatalf("open: %v", opened)
@@ -467,12 +470,24 @@ func TestWorkbenchOpenPRAsksForClone(t *testing.T) {
 	}
 
 	notClone := t.TempDir()
-	if w := postJSON(t, wb, "/api/wb/open", `{"target":"`+pr+`","clone":"`+notClone+`"}`); w.Code != http.StatusBadRequest {
+	notCloneBody, _ := json.Marshal(map[string]any{"target": pr, "clone": notClone})
+	if w := postJSON(t, wb, "/api/wb/open", string(notCloneBody)); w.Code != http.StatusBadRequest {
 		t.Fatalf("non-clone accepted: %d %s", w.Code, w.Body.String())
 	}
 
+	// Opening in Fast (API-only) mode skips the local clone check cleanly.
+	fastBody, _ := json.Marshal(map[string]any{"target": pr, "fast": true})
+	if w := postJSON(t, wb, "/api/wb/open", string(fastBody)); w.Code != http.StatusOK {
+		t.Fatalf("fast PR open refused: %d %s", w.Code, w.Body.String())
+	}
+	if items := wb.store.Load().Items; len(items) != 1 || !items[0].Fast {
+		t.Fatalf("fast PR item not recorded with Fast=true: %+v", items)
+	}
+	wb.store.Update(func(f *wbFile) { f.Items = nil })
+
 	clone := gitRepoWithRemotes(t, map[string]string{"origin": "git@github.com:acme/widget.git"})
-	if w := postJSON(t, wb, "/api/wb/open", `{"target":"`+pr+`","clone":"`+clone+`"}`); w.Code != http.StatusOK {
+	cloneBody, _ := json.Marshal(map[string]any{"target": pr, "clone": clone})
+	if w := postJSON(t, wb, "/api/wb/open", string(cloneBody)); w.Code != http.StatusOK {
 		t.Fatalf("clone refused: %d %s", w.Code, w.Body.String())
 	}
 	if got := wb.store.Load().Clones["acme/widget"]; got != clone {

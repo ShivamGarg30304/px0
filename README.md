@@ -68,6 +68,9 @@ px0 main.go:42
 # Review a pull request: GitHub, GitLab, Gitea/Forgejo/Codeberg, or Bitbucket Cloud
 # (first time? see docs/features/pr-review-getting-started.md)
 px0 https://github.com/owner/repo/pull/123
+px0 -repo ~/code/repo https://github.com/owner/repo/pull/123   # reuse existing local clone (remembered)
+px0 -fast https://github.com/owner/repo/pull/123               # instant API-first review (zero clone)
+px0 -sparse https://github.com/owner/repo/pull/123             # sparse worktree (PR-touched files only)
 px0 https://gitlab.com/group/project/-/merge_requests/45
 px0 https://codeberg.org/owner/repo/pulls/7
 px0 https://bitbucket.org/workspace/repo/pull-requests/9

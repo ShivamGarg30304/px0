@@ -40,6 +40,8 @@ type Settings struct {
 	BitbucketToken              *string  `json:"bitbucket.token,omitempty"`
 	BitbucketEmail              *string  `json:"bitbucket.email,omitempty"`
 	GitCommitMessageInstruction *string  `json:"git.commitMessageInstruction,omitempty"`
+	GitLFSSmudge                *bool    `json:"git.lfsSmudge,omitempty"`
+	PRSparseCheckout            *bool    `json:"pr.sparseCheckout,omitempty"`
 	ServerBasePath              *string  `json:"server.basePath,omitempty"`
 	ExplorerAutoReveal          *bool    `json:"explorer.autoReveal,omitempty"`
 	TipsEnabled                 *bool    `json:"tips.enabled,omitempty"`
@@ -308,6 +310,22 @@ var Schema = []SchemaItem{
 		Category:    "Git & Diff",
 		Type:        "boolean",
 		Default:     true,
+	},
+	{
+		Key:         "git.lfsSmudge",
+		Title:       "Git LFS Smudge on PR Checkout",
+		Description: "Download Git LFS binary objects when checking out pull requests. Disabled by default so large asset repositories open in seconds.",
+		Category:    "Git & Diff",
+		Type:        "boolean",
+		Default:     false,
+	},
+	{
+		Key:         "pr.sparseCheckout",
+		Title:       "Sparse PR Checkout",
+		Description: "Materialize only PR-touched directories in temporary PR worktrees instead of checking out every file in huge repositories.",
+		Category:    "Git & Diff",
+		Type:        "boolean",
+		Default:     false,
 	},
 	{
 		Key:         "lsp.enabled",
