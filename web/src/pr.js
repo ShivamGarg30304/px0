@@ -1052,6 +1052,13 @@ async function launchPRInWorkbench(target) {
     });
     const j = await r.json();
     if (j.error) throw new Error(j.error);
+    if (j.needClone || !j.href) {
+      const wbHref = new URL(S.meta.workbench, location.origin).href;
+      if (tab) tab.location.href = wbHref;
+      else location.href = wbHref;
+      showToast('!', 'Open this PR from the Workbench to choose a clone location', 4000);
+      return;
+    }
     const href = new URL(j.href, location.origin).href;
     if (tab) tab.location.href = href;
     else location.href = href;

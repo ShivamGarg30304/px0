@@ -100,30 +100,69 @@ func (vm *verifyManager) Run(root, command string) VerifyRunSnapshot {
 		defer cancel()
 		var cmd *exec.Cmd
 		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(ctx, "cmd", "/C", command)
+			cmd = exec.Command("cmd", "/C", command)
 		} else {
-			cmd = exec.CommandContext(ctx, "sh", "-c", command)
+			cmd = exec.Command("sh", "-c", command)
 		}
+		configureVerifyCmd(cmd)
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(), "CI=1", "GIT_TERMINAL_PROMPT=0")
 		cmd.Stdout = buf
 		cmd.Stderr = buf
 
-		err := cmd.Run()
+		if err := ctx.Err(); err != nil {
+			vm.mu.Lock()
+			if vm.buf == buf {
+				vm.snap.Running = false
+				vm.snap.OK = false
+				if err == context.DeadlineExceeded {
+					vm.snap.ExitCode = 124
+					vm.snap.Error = "verify command timed out"
+				} else {
+					vm.snap.ExitCode = 130
+					vm.snap.Error = "cancelled"
+				}
+				vm.snap.DurationMs = time.Since(now).Milliseconds()
+				vm.cancel = nil
+			}
+			vm.mu.Unlock()
+			return
+		}
+
+		err := cmd.Start()
+		if err == nil {
+			killTree, releaseTree := attachVerifyProcessTree(cmd)
+			defer releaseTree()
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			select {
+			case err = <-done:
+			case <-ctx.Done():
+				killTree()
+				select {
+				case err = <-done:
+				case <-time.After(3 * time.Second):
+					err = ctx.Err()
+				}
+			}
+		}
 		exitCode := 0
 		errStr := ""
 		if err != nil {
 			errStr = err.Error()
-			if ee, ok := err.(*exec.ExitError); ok {
-				exitCode = ee.ExitCode()
-			} else if ctx.Err() == context.DeadlineExceeded {
+			switch {
+			case ctx.Err() == context.DeadlineExceeded:
 				exitCode = 124
 				errStr = "verify command timed out"
-			} else if ctx.Err() == context.Canceled {
+			case ctx.Err() == context.Canceled:
 				exitCode = 130
 				errStr = "cancelled"
-			} else {
-				exitCode = 1
+			default:
+				if ee, ok := err.(*exec.ExitError); ok {
+					exitCode = ee.ExitCode()
+				} else {
+					exitCode = 1
+				}
 			}
 		}
 

@@ -1758,7 +1758,7 @@ type lspCallItem struct {
 // named may be allowlisted for opening; paths that arrived from the browser
 // must pass allow=false.
 func (m *lspManager) treePath(abs string, allow bool) (rel string, ext bool) {
-	rel, err := filepath.Rel(m.root, abs)
+	rel, err := filepath.Rel(m.getRoot(), abs)
 	if err != nil || strings.HasPrefix(rel, "..") {
 		// The standard library, or a dependency in the module cache.
 		if allow {
@@ -2152,6 +2152,26 @@ func (m *lspManager) discover() {
 	m.mu.Unlock()
 }
 
+// SetRoot retargets the LSP manager to a new workspace root (used when
+// upgrading an API-first -fast PR session to a full local worktree in place).
+func (m *lspManager) SetRoot(newRoot string) {
+	if m == nil {
+		return
+	}
+	m.Stop("")
+	m.mu.Lock()
+	m.root = newRoot
+	m.stopped = map[string]bool{}
+	m.failed = map[string]string{}
+	m.mu.Unlock()
+}
+
+func (m *lspManager) getRoot() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.root
+}
+
 func (m *lspManager) isDiscovered() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -2448,7 +2468,7 @@ func (m *lspManager) spawn(def *lspServerDef, done chan struct{}) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	c := newLSPClient(*def, m.root)
+	c := newLSPClient(*def, m.getRoot())
 	err := c.start(ctx)
 
 	discard := false
@@ -2516,7 +2536,7 @@ func (m *lspManager) RefreshOpenDocs() {
 				c.closeDoc(abs)
 				continue
 			}
-			rel, err := filepath.Rel(m.root, abs)
+			rel, err := filepath.Rel(m.getRoot(), abs)
 			if err != nil {
 				rel = abs
 			}

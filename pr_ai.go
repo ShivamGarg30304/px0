@@ -745,7 +745,7 @@ func (s *Server) handlePRAISuggestComments(w http.ResponseWriter, r *http.Reques
 				errMsg = errMsg + "\n" + tail
 			}
 			s.aiReview.mu.Lock()
-			if cur := s.aiReview.byID[rID]; cur != nil {
+			if cur := s.aiReview.byID[rID]; cur != nil && cur.Error != "cancelled" {
 				cur.Running = false
 				cur.Error = errMsg
 				if cleaned != "" {

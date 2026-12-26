@@ -1730,6 +1730,44 @@ func NewGitWatcher(ix *Index) *GitWatcher {
 	return gw
 }
 
+// SetRoot retargets the GitWatcher to a new directory (used when upgrading an
+// API-first -fast PR session to a full local git worktree in place).
+func (gw *GitWatcher) SetRoot(newRoot string) {
+	if gw == nil {
+		return
+	}
+	gw.mu.Lock()
+	gw.root = newRoot
+	gw.hasMetaCache = false
+	gw.lastInGit = false
+	gw.lastHeadCommit = ""
+	gw.mu.Unlock()
+	gw.Trigger()
+}
+
+func (gw *GitWatcher) getRoot() string {
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	return gw.root
+}
+
+func (gw *GitWatcher) fastPRPayload() GitStatusPayload {
+	count, files, statuses, dirtyDirs := gw.ix.VirtualGitSnapshot()
+	if files == nil {
+		files = []string{}
+	}
+	if statuses == nil {
+		statuses = map[string]string{}
+	}
+	return GitStatusPayload{
+		Git:        true,
+		GitChanges: count,
+		GitFiles:   files,
+		Statuses:   statuses,
+		DirtyDirs:  dirtyDirs,
+	}
+}
+
 // Start begins the background monitoring goroutine.
 func (gw *GitWatcher) Start(ctx context.Context) {
 	if gitDisabled {
@@ -1737,8 +1775,9 @@ func (gw *GitWatcher) Start(ctx context.Context) {
 	}
 
 	var gitdir string
-	if gitAvailable(gw.root) {
-		gitdir = gitDir(gw.root)
+	root := gw.getRoot()
+	if gitAvailable(root) {
+		gitdir = gitDir(root)
 		gw.recordGitMeta(gitdir)
 	}
 
@@ -1909,8 +1948,12 @@ func (gw *GitWatcher) Refresh() GitStatusPayload {
 }
 
 func (gw *GitWatcher) refreshInternal(worktreeOnly bool) (GitStatusPayload, bool) {
+	if gw.ix.IsVirtualPR() {
+		return gw.fastPRPayload(), false
+	}
+	root := gw.getRoot()
 	ready := gw.ix.Ready()
-	inGit := gitAvailable(gw.root)
+	inGit := gitAvailable(root)
 	count, files, changed, statuses, dirtyDirs, staged, yourStatuses, yourDirtyDirs := gw.ix.UpdateGitStatus()
 	partial := gw.ix.GitPartial()
 
@@ -1942,17 +1985,17 @@ func (gw *GitWatcher) refreshInternal(worktreeOnly bool) (GitStatusPayload, bool
 		gw.mu.Unlock()
 
 		if !canReuseMeta {
-			recentCommits = gitRecentCommits(gw.root, 5)
+			recentCommits = gitRecentCommits(root, 5)
 			headCommit := ""
 			if len(recentCommits) > 0 {
 				headCommit = recentCommits[0].Hash
 			}
-			ahead, behind = gw.aheadBehind()
+			ahead, behind = gw.aheadBehind(root)
 			if validSHA(pushedHead) && ahead > 0 {
-				rewritten = !gitIsAncestor(gw.root, pushedHead, "HEAD")
+				rewritten = !gitIsAncestor(root, pushedHead, "HEAD")
 			}
-			branch = gitCurrentBranch(gw.root)
-			commitsURL = gitCommitsWebURL(gw.root, branch)
+			branch = gitCurrentBranch(root)
+			commitsURL = gitCommitsWebURL(root, branch)
 
 			gw.mu.Lock()
 			if headCommit != gw.lastHeadCommit || branch != gw.lastBranch || ahead != gw.lastAhead || behind != gw.lastBehind || rewritten != gw.lastRewritten {
@@ -2004,11 +2047,11 @@ func (gw *GitWatcher) refreshInternal(worktreeOnly bool) (GitStatusPayload, bool
 // checkout is a detached HEAD with no upstream, so "ahead" is measured from the
 // PR head it was checked out at (or last pushed to) -- exactly the reviewer's
 // own commits. Behind stays 0 there: knowing it needs a fetch, which Pull does.
-func (gw *GitWatcher) aheadBehind() (ahead, behind int) {
+func (gw *GitWatcher) aheadBehind(root string) (ahead, behind int) {
 	if head := gw.ix.PushedHead(); head != "" {
-		return gitCountSince(gw.root, head), 0
+		return gitCountSince(root, head), 0
 	}
-	ahead, behind, _ = gitAheadBehind(gw.root)
+	ahead, behind, _ = gitAheadBehind(root)
 	return ahead, behind
 }
 
@@ -2036,9 +2079,13 @@ func (gw *GitWatcher) Subscribe() (<-chan []byte, func()) {
 	ch := make(chan []byte, 16)
 
 	// Immediately send current state to newly connected client
-	inGit := gitAvailable(gw.root)
 	var initialMsg []byte
-	if inGit {
+	if gw.ix.IsVirtualPR() {
+		payload := gw.fastPRPayload()
+		if data, err := json.Marshal(payload); err == nil {
+			initialMsg = []byte(fmt.Sprintf("event: git-status\ndata: %s\n\n", data))
+		}
+	} else if gitAvailable(gw.getRoot()) {
 		payload := gw.Refresh()
 		if data, err := json.Marshal(payload); err == nil {
 			initialMsg = []byte(fmt.Sprintf("event: git-status\ndata: %s\n\n", data))

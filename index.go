@@ -58,6 +58,7 @@ type Index struct {
 	prHead           string
 	prFiles          map[string]string
 	pushedHead       string // PR mode: remote branch tip as of the last push; bounds "unpushed"
+	virtualPR        bool   // true while serving API-first (-fast) virtual PR files
 	readyCh          chan struct{}
 }
 
@@ -78,6 +79,7 @@ func (ix *Index) Root() string {
 func (ix *Index) SwitchRoot(newRoot string) {
 	ix.mu.Lock()
 	ix.root = newRoot
+	ix.virtualPR = false
 	ix.files = nil
 	ix.children = map[string][]Node{}
 	ix.gitStatusMap = nil
@@ -87,6 +89,40 @@ func (ix *Index) SwitchRoot(newRoot string) {
 	ix.gitFiles = nil
 	ix.gitChanges = 0
 	ix.mu.Unlock()
+}
+
+// IsVirtualPR reports whether the index currently holds API-first (-fast)
+// virtual PR entries with no local git worktree on disk.
+func (ix *Index) IsVirtualPR() bool {
+	if ix == nil {
+		return false
+	}
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return ix.virtualPR
+}
+
+// VirtualGitSnapshot returns the in-memory PR file statuses and dirty folders
+// for -fast PR mode so SSE git-status and /api/git/refresh preserve git view.
+func (ix *Index) VirtualGitSnapshot() (count int, files []string, statuses map[string]string, dirtyDirs map[string]bool) {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	count = ix.gitChanges
+	files = append([]string(nil), ix.gitFiles...)
+	statuses = make(map[string]string, len(ix.gitStatusMap))
+	dirtyDirs = map[string]bool{}
+	for p, st := range ix.gitStatusMap {
+		statuses[p] = st
+		for cur := p; ; {
+			i := strings.LastIndexByte(cur, '/')
+			if i < 0 {
+				break
+			}
+			cur = cur[:i]
+			dirtyDirs[cur] = true
+		}
+	}
+	return count, files, statuses, dirtyDirs
 }
 
 // LoadVirtualPRFiles populates the index entirely in memory from forge API
@@ -176,6 +212,7 @@ func (ix *Index) LoadVirtualPRFiles(diffs []PRFileDiff) {
 	}
 
 	ix.mu.Lock()
+	ix.virtualPR = true
 	ix.files = files
 	ix.children = children
 	ix.gitStatusMap = gs
@@ -213,10 +250,11 @@ func (ix *Index) DiffBase() string {
 func (ix *Index) SetPRHead(head string) {
 	ix.mu.Lock()
 	base := ix.diffBase
+	rootDir := ix.root
 	ix.mu.Unlock()
 	// The PR's own file set only moves with the head or the base, so it is
 	// worked out here once rather than on every git-status tick.
-	files := gitFilesBetween(ix.root, base, head)
+	files := gitFilesBetween(rootDir, base, head)
 	ix.mu.Lock()
 	ix.prHead = head
 	ix.prFiles = files
@@ -370,7 +408,7 @@ func (ix *Index) underIgnoredLocked(dir string) bool {
 // marking all child nodes as Ignored. This allows the file tree UI to expand ignored directories
 // without needing them to be walked or kept in the search index.
 func (ix *Index) listIgnored(dir string) ([]Node, bool) {
-	ents, err := os.ReadDir(filepath.Join(ix.root, filepath.FromSlash(dir)))
+	ents, err := os.ReadDir(filepath.Join(ix.Root(), filepath.FromSlash(dir)))
 	if err != nil {
 		return nil, false
 	}
@@ -492,7 +530,7 @@ func computeDirtyState(gs, ys map[string]string) (dirtyDirs, yourDirtyDirs map[s
 func (ix *Index) Build() {
 	start := time.Now()
 	root := ignore.New(nil)
-	root = root.Child(ignore.ReadGitignore(ix.root, ""))
+	root = root.Child(ignore.ReadGitignore(ix.Root(), ""))
 
 	// Run git status concurrently with the directory walk so the 80-300ms git
 	// subprocess overlaps the filesystem scan, and root directory entries are
@@ -512,7 +550,7 @@ func (ix *Index) Build() {
 	}
 	gsCh := make(chan gitRes, 1)
 	go func() {
-		gs, staged, partial, yourStatuses := gitStatusAndStagedAgainst(ix.root, base, head)
+		gs, staged, partial, yourStatuses := gitStatusAndStagedAgainst(ix.Root(), base, head)
 		dirtyDirs, yourDirtyDirs, gitFiles := computeDirtyState(gs, yourStatuses)
 		gsCh <- gitRes{
 			gs:           gs,
@@ -618,7 +656,7 @@ func (ix *Index) Build() {
 	}
 
 	wg.Add(1)
-	walk(ix.root, "", root)
+	walk(ix.Root(), "", root)
 	wg.Wait()
 
 	gr := <-gsCh
@@ -808,13 +846,14 @@ func (ix *Index) GitPartial() map[string]bool {
 // anything changed (status, staged, or yourStatus), and the raw status/staged/dirty-dir
 // maps.
 func (ix *Index) UpdateGitStatus() (count int, files []string, changed bool, statuses map[string]string, dirtyDirs map[string]bool, staged map[string]bool, yourStatuses map[string]string, yourDirtyDirs map[string]bool) {
-	if !ix.Ready() || gitDisabled || !gitAvailable(ix.root) {
+	rootDir := ix.Root()
+	if !ix.Ready() || gitDisabled || !gitAvailable(rootDir) {
 		return 0, nil, false, nil, nil, nil, nil, nil
 	}
 
 	base := ix.DiffBase()
 	head := ix.PRHead()
-	gs, sg, pt, ys := gitStatusAndStagedAgainst(ix.root, base, head)
+	gs, sg, pt, ys := gitStatusAndStagedAgainst(rootDir, base, head)
 	if gs == nil {
 		gs = map[string]string{}
 	}
@@ -887,7 +926,7 @@ func (ix *Index) UpdateGitStatus() (count int, files []string, changed bool, sta
 				newYourStatus := ys[node.Path]
 
 				if (node.Status == "D" || node.YourStatus == "D") && newStatus != "D" && newYourStatus != "D" {
-					absPath := filepath.Join(ix.root, filepath.FromSlash(node.Path))
+					absPath := filepath.Join(rootDir, filepath.FromSlash(node.Path))
 					if _, err := os.Stat(absPath); err != nil {
 						continue // committed deletion: remove from tree
 					}
@@ -904,7 +943,7 @@ func (ix *Index) UpdateGitStatus() (count int, files []string, changed bool, sta
 	}
 
 	injectDeletedNodes(ix.children, gs, sg, pt, ys, newDirtyDirs, newYourDirtyDirs)
-	cleanupEmptyDirs(ix.children, ix.root)
+	cleanupEmptyDirs(ix.children, rootDir)
 
 	ix.gitChanges = len(newGitFiles)
 	ix.gitFiles = newGitFiles
@@ -929,7 +968,7 @@ func (ix *Index) TouchPath(rel string) {
 	if rel == "" || strings.Contains(rel, "..") {
 		return
 	}
-	abs := filepath.Join(ix.root, filepath.FromSlash(rel))
+	abs := filepath.Join(ix.Root(), filepath.FromSlash(rel))
 	info, err := os.Stat(abs)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -957,7 +996,8 @@ func (ix *Index) TouchPath(rel string) {
 		return
 	}
 
-	ig := ignore.New(nil).Child(ignore.ReadGitignore(ix.root, ""))
+	rootDir := ix.Root()
+	ig := ignore.New(nil).Child(ignore.ReadGitignore(rootDir, ""))
 	parts := strings.Split(rel, "/")
 	for i := 0; i < len(parts)-1; i++ {
 		if vcsDirs[parts[i]] {
@@ -967,7 +1007,7 @@ func (ix *Index) TouchPath(rel string) {
 		if ig.Match(subDir, true) {
 			return
 		}
-		absSub := filepath.Join(ix.root, filepath.FromSlash(subDir))
+		absSub := filepath.Join(rootDir, filepath.FromSlash(subDir))
 		if extra := ignore.ReadGitignore(absSub, subDir); len(extra) > 0 {
 			ig = ig.Child(extra)
 		}

@@ -250,6 +250,21 @@ func (m *agentManager) Detect() []agentHarness {
 	return out
 }
 
+func (m *agentManager) SetRoot(newRoot string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.root = newRoot
+	m.mu.Unlock()
+}
+
+func (m *agentManager) getRoot() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.root
+}
+
 func (m *agentManager) Name() string {
 	if m == nil {
 		return ""
@@ -488,7 +503,8 @@ func (m *agentManager) run(ctx context.Context, cancel context.CancelFunc, job *
 		ui.VerbosePrompt(job.ID, job.Harness, prompt, os.Stdout)
 	}
 
-	before := worktreeSnapshot(m.root)
+	root := m.getRoot()
+	before := worktreeSnapshot(root)
 
 	stdoutStreamer := newLineStreamer(job.out, ui.Faint("│", os.Stdout), os.Stdout)
 	stderrStreamer := newLineStreamer(job.stderr, ui.Dim("│", os.Stdout), os.Stdout)
@@ -497,7 +513,7 @@ func (m *agentManager) run(ctx context.Context, cancel context.CancelFunc, job *
 	defer cleanupPrompt()
 
 	res := harness.Run(ctx, harness.Command{Name: job.Harness, Args: template}, execPrompt, harness.Options{
-		Dir:      m.root,
+		Dir:      root,
 		Timeout:  agentTimeout,
 		LogBytes: agentLogBytes,
 		Stdout:   stdoutStreamer,
@@ -507,7 +523,7 @@ func (m *agentManager) run(ctx context.Context, cancel context.CancelFunc, job *
 	stderrStreamer.Flush()
 	err := res.Err
 
-	changed := changedSince(m.root, before)
+	changed := changedSince(root, before)
 	m.settle(changed)
 
 	m.mu.Lock()
@@ -556,8 +572,9 @@ func (m *agentManager) run(ctx context.Context, cancel context.CancelFunc, job *
 // Language servers hold their own copy of the file and never saw the write, so
 // they are closed here too and reopen on the next request.
 func (m *agentManager) settle(changed []string) {
+	root := m.getRoot()
 	for _, rel := range changed {
-		abs := filepath.Join(m.root, filepath.FromSlash(rel))
+		abs := filepath.Join(root, filepath.FromSlash(rel))
 		render.Evict(abs)
 		if m.lsp != nil {
 			m.lsp.CloseDoc(abs, rel)
@@ -1285,6 +1302,23 @@ func (t *thread) summary() threadSummary {
 }
 
 // List returns every thread, most recently active first.
+// SetRoot retargets the thread manager to a new workspace root (used when
+// upgrading an API-first -fast PR session to a local worktree in place).
+func (tm *threadManager) SetRoot(newRoot string) {
+	if tm == nil {
+		return
+	}
+	tm.mu.Lock()
+	tm.root = newRoot
+	tm.mu.Unlock()
+}
+
+func (tm *threadManager) getRoot() string {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	return tm.root
+}
+
 func (tm *threadManager) List() []threadSummary {
 	return tm.ListByKind("all")
 }
@@ -1609,7 +1643,7 @@ func (tm *threadManager) createCursorChat(ctx context.Context, bin string) strin
 	c, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(c, bin, "create-chat")
-	cmd.Dir = tm.root
+	cmd.Dir = tm.getRoot()
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -1679,8 +1713,9 @@ func (tm *threadManager) runTurn(ctx context.Context, cancel context.CancelFunc,
 		ui.VerbosePrompt(0, r.name, prompt, os.Stdout)
 	}
 
-	before := worktreeSnapshot(tm.root)
-	beforeSHA := gitSnapshotWorktree(tm.root)
+	root := tm.getRoot()
+	before := worktreeSnapshot(root)
+	beforeSHA := gitSnapshotWorktree(root)
 	started := time.Now()
 	stderr := &tailBuffer{max: agentLogBytes}
 	sink := &threadSink{tm: tm, tid: r.tid, turn: r.turn, harness: r.name}
@@ -1689,7 +1724,7 @@ func (tm *threadManager) runTurn(ctx context.Context, cancel context.CancelFunc,
 	defer cleanupPrompt()
 
 	res := harness.Run(ctx, harness.Command{Name: r.name, Args: argv, Model: r.model}, execPrompt, harness.Options{
-		Dir:      tm.root,
+		Dir:      root,
 		Timeout:  threadTurnTimeout,
 		LogBytes: agentLogBytes,
 		Stdout:   sink,
@@ -1701,10 +1736,10 @@ func (tm *threadManager) runTurn(ctx context.Context, cancel context.CancelFunc,
 		err = errors.New(sink.failure)
 	}
 
-	changed := changedSince(tm.root, before)
+	changed := changedSince(root, before)
 	afterSHA := ""
 	if len(changed) > 0 && beforeSHA != "" {
-		afterSHA = gitSnapshotWorktree(tm.root)
+		afterSHA = gitSnapshotWorktree(root)
 	}
 	tm.agent.settle(changed)
 
@@ -1816,7 +1851,7 @@ func (tm *threadManager) RevertTurn(id string, turnID int) (*thread, []string, e
 	paths := append([]string(nil), target.Changed...)
 	tm.mu.Unlock()
 
-	if err := gitRestoreSnapshotPaths(tm.root, beforeSHA, paths); err != nil {
+	if err := gitRestoreSnapshotPaths(tm.getRoot(), beforeSHA, paths); err != nil {
 		return nil, nil, err
 	}
 	tm.agent.settle(paths)
@@ -1937,8 +1972,8 @@ func (s *threadSink) text(text string, block bool) {
 }
 
 func (s *threadSink) tool(text string) {
-	if s.tm.root != "" {
-		prefix := filepath.ToSlash(strings.TrimRight(s.tm.root, "/")) + "/"
+	if root := s.tm.getRoot(); root != "" {
+		prefix := filepath.ToSlash(strings.TrimRight(root, "/")) + "/"
 		text = strings.ReplaceAll(text, prefix, "")
 	}
 	s.tm.mu.Lock()

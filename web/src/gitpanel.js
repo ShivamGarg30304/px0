@@ -830,7 +830,10 @@ let currentCommitsUrl = '';
 function updateSeeAllCommits(commitsUrl, commitCount) {
   if (commitsUrl) currentCommitsUrl = commitsUrl;
   if (S.meta?.pr) {
-    currentCommitsUrl = `https://github.com/${S.meta.pr.owner}/${S.meta.pr.repo}/pull/${S.meta.pr.number}/commits`;
+    const prUrl = String(S.meta.pr.url || '').replace(/\/+$/, '');
+    currentCommitsUrl = prUrl
+      ? `${prUrl}/commits`
+      : `https://github.com/${S.meta.pr.owner}/${S.meta.pr.repo}/pull/${S.meta.pr.number}/commits`;
   }
   const link = $('#git-see-all-commits');
   if (!link) return;

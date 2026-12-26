@@ -151,7 +151,7 @@ export function initVerify() {
     const on_ = !!e.currentTarget.checked;
     if (vfyStatus) vfyStatus.autoRun = on_;
     try {
-      await apiPostJson('/api/settings', { updates: { 'verify.autoRun': on_ } });
+      await apiPostJson('/api/settings', { 'verify.autoRun': on_ });
       showToast('✓', on_ ? 'Auto-verify enabled' : 'Auto-verify disabled');
     } catch {}
   });

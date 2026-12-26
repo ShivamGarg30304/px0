@@ -245,9 +245,10 @@ export async function loadGutter(d) {
   // Same stale-answer guard as drawDiff: the doc may be pointed at a different
   // commit (or back at the working tree) before this resolves.
   const ref = d.diffRef || '';
+  const base = d.diffBase || '';
   try {
-    const j = await api('/api/gutter', { path: d.path, ref });
-    if ((d.diffRef || '') !== ref) return;
+    const j = await api('/api/gutter', { path: d.path, ref, base });
+    if ((d.diffRef || '') !== ref || (d.diffBase || '') !== base) return;
     d.diffAvailable = !!j.available;
     if (j.available && d.diffMode === null && !d.diffDismissed && d.openedInDiffView) {
       d.diffMode = layoutPref() || 'split';
@@ -295,11 +296,12 @@ export async function reloadOpenTabs({ onlyIfChanged = false } = {}) {
     anchor: t.cur || 1,
     start: t.cur ? Math.max(0, Math.floor((t.cur - 1) / CHUNK) * CHUNK) : 0,
     ref: t.diffRef || '',
+    base: t.diffBase || '',
   }));
 
   let anyChanged = false;
   const results = await Promise.allSettled(
-    targets.map(tgt => api('/api/file', { path: tgt.path, start: tgt.start, count: CHUNK, ref: tgt.ref }))
+    targets.map(tgt => api('/api/file', { path: tgt.path, start: tgt.start, count: CHUNK, ref: tgt.ref, base: tgt.base }))
   );
 
   for (let i = 0; i < targets.length; i++) {

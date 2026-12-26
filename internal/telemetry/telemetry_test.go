@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -187,9 +188,8 @@ func TestTelemetryDisabledWithoutKey(t *testing.T) {
 
 func TestGetOrGenerateDistinctID(t *testing.T) {
 	tempHome := t.TempDir()
-	origHome := os.Getenv("HOME")
-	os.Setenv("HOME", tempHome)
-	defer os.Setenv("HOME", origHome)
+	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
 
 	// First call generates new ID and saves to tempHome/.px0/anonymous_id
 	id1 := getOrGenerateDistinctID()
@@ -204,7 +204,7 @@ func TestGetOrGenerateDistinctID(t *testing.T) {
 	}
 
 	// Corrupt file (too short) -> regenerates
-	idPath := tempHome + "/.px0/anonymous_id"
+	idPath := filepath.Join(tempHome, ".px0", "anonymous_id")
 	_ = os.WriteFile(idPath, []byte("short"), 0644)
 	id3 := getOrGenerateDistinctID()
 	if id3 == "short" || len(id3) < 16 {

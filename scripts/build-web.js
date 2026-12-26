@@ -97,7 +97,7 @@ function buildWithNode(entryFile, outFile) {
 
   for (const modPath of moduleOrder) {
     const rel = path.relative(rootDir, modPath);
-    let src = fs.readFileSync(modPath, 'utf8');
+    let src = fs.readFileSync(modPath, 'utf8').replace(/\r\n?/g, '\n');
 
     for (const m of src.matchAll(declRegex)) {
       const prev = declaredIn.get(m[1]);
