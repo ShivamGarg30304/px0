@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"px0/internal/render"
 )
@@ -648,7 +650,11 @@ func (s *Server) handleCodeUnderstanding(w http.ResponseWriter, r *http.Request)
 				continue
 			}
 			var diffText string
-			if isPR {
+			if isPR && s.pr != nil && s.pr.IsFast() {
+				if fd, ok := s.pr.FastDiff(t.path); ok {
+					diffText = fd.Patch
+				}
+			} else if isPR {
 				diffText = gitDiffBetween(root, t.path, diffBase, prHeadSHA)
 				if diffText == "" {
 					diffText = gitDiffAgainst(root, t.path, diffBase)
@@ -999,11 +1005,17 @@ func (s *Server) handleUnderstandingPseudocode(w http.ResponseWriter, r *http.Re
 		diffBase := s.getDiffBase()
 		prHeadSHA := s.getPRHeadSHA()
 		diff := ""
-		if s.pr != nil && prHeadSHA != "" {
-			diff = gitDiffBetween(root, rel, diffBase, prHeadSHA)
-		}
-		if diff == "" {
-			diff = gitDiffAgainst(root, rel, diffBase)
+		if s.pr != nil && s.pr.IsFast() {
+			if fd, ok := s.pr.FastDiff(rel); ok {
+				diff = fd.Patch
+			}
+		} else {
+			if s.pr != nil && prHeadSHA != "" {
+				diff = gitDiffBetween(root, rel, diffBase, prHeadSHA)
+			}
+			if diff == "" {
+				diff = gitDiffAgainst(root, rel, diffBase)
+			}
 		}
 		if strings.TrimSpace(diff) == "" {
 			// Fall back cleanly to full-file pseudocode when there is no diff.
@@ -1019,7 +1031,15 @@ func (s *Server) handleUnderstandingPseudocode(w http.ResponseWriter, r *http.Re
 	}
 
 	if mode != "diff" {
-		rawBytes, err := os.ReadFile(abs)
+		var rawBytes []byte
+		var err error
+		if s.pr != nil && s.pr.IsFast() {
+			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			rawBytes, err = s.pr.FastFileContent(ctx, rel)
+			cancel()
+		} else {
+			rawBytes, err = os.ReadFile(abs)
+		}
 		if err != nil {
 			fail(w, http.StatusNotFound, err.Error())
 			return

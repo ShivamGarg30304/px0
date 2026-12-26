@@ -65,11 +65,9 @@ type prSession struct {
 	fastOrder  []PRFileDiff
 	fastCache  map[string][]byte // "ref\x00path" -> raw file content (fast mode only)
 
-	viewedFiles      map[string]string     // slash path -> blob/patch hash when marked viewed
-	lastReviewedSHA  string                // PR head SHA as of last review/mark-reviewed
-	incrementalBase  string                // cached incremental compare base
-	incrementalHead  string                // cached incremental compare head
-	incrementalFiles map[string]PRFileDiff // cached incremental patches (fast mode)
+	viewedFiles     map[string]string                // slash path -> blob/patch hash when marked viewed
+	lastReviewedSHA string                           // PR head SHA as of last review/mark-reviewed
+	rangeCache      map[string]map[string]PRFileDiff // "base..head" -> relPath -> PRFileDiff (fast mode)
 
 	comments []prComment
 	nextID   int64
@@ -107,11 +105,18 @@ func (p *prSession) FastDiff(rel string) (PRFileDiff, bool) {
 }
 
 func (p *prSession) FastFileContent(ctx context.Context, rel string) ([]byte, error) {
+	return p.FastFileContentAt(ctx, "", rel)
+}
+
+func (p *prSession) FastFileContentAt(ctx context.Context, refOverride, rel string) ([]byte, error) {
 	rel = strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "/")
 	p.mu.Lock()
-	ref := p.meta.HeadSHA
+	ref := strings.TrimSpace(refOverride)
 	if ref == "" {
-		ref = p.meta.HeadRef
+		ref = p.meta.HeadSHA
+		if ref == "" {
+			ref = p.meta.HeadRef
+		}
 	}
 	key := ref + "\x00" + rel
 	if cached, ok := p.fastCache[key]; ok {
@@ -583,15 +588,23 @@ func (p *prSession) Close() {
 	if p == nil {
 		return
 	}
-	if p.scopeDir != "" {
-		os.RemoveAll(p.scopeDir)
+	p.mu.Lock()
+	scopeDir := p.scopeDir
+	srcRepo := p.srcRepo
+	worktree := p.worktree
+	num := p.meta.Number
+	p.mu.Unlock()
+	if scopeDir != "" {
+		os.RemoveAll(scopeDir)
 	}
-	if p.srcRepo != "" {
-		exec.Command("git", "-C", p.srcRepo, "worktree", "remove", "--force", p.worktree).Run()
-		exec.Command("git", "-C", p.srcRepo, "update-ref", "-d", fmt.Sprintf("refs/px0/pr/%d", p.meta.Number)).Run()
-		exec.Command("git", "-C", p.srcRepo, "update-ref", "-d", fmt.Sprintf("refs/px0/base/%d", p.meta.Number)).Run()
+	if srcRepo != "" {
+		exec.Command("git", "-C", srcRepo, "worktree", "remove", "--force", worktree).Run()
+		exec.Command("git", "-C", srcRepo, "update-ref", "-d", fmt.Sprintf("refs/px0/pr/%d", num)).Run()
+		exec.Command("git", "-C", srcRepo, "update-ref", "-d", fmt.Sprintf("refs/px0/base/%d", num)).Run()
 	}
-	os.RemoveAll(p.worktree)
+	if worktree != "" {
+		os.RemoveAll(worktree)
+	}
 }
 
 // httpsRemoteURL rewrites an ssh-style remote (git@github.com:o/r.git,
@@ -697,14 +710,38 @@ var errPRDiverged = errors.New("local checkout has diverged from the PR head; re
 // should surface errPRDiverged as "not supported, resolve manually".
 func (p *prSession) Pull() (info string, err error) {
 	p.mu.Lock()
+	fast := p.fastMode
+	provider, target, token := p.provider, p.target, p.token
 	worktree, srcRepo, srcRemote, num := p.worktree, p.srcRepo, p.srcRemote, p.meta.Number
 	if srcRemote == "" {
 		srcRemote = "origin"
 	}
-	target, baseRef := p.target, p.meta.BaseRef
+	baseRef := p.meta.BaseRef
 	headRepoCloneURL, headRef := p.meta.HeadRepoCloneURL, p.meta.HeadRef
-	token := p.token
 	p.mu.Unlock()
+	if fast {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		fresh, err := provider.FetchPR(ctx, target, token)
+		if err != nil {
+			return "", err
+		}
+		diffs, err := provider.FetchPRFiles(ctx, target, token)
+		if err != nil {
+			return "", err
+		}
+		fm := make(map[string]PRFileDiff, len(diffs))
+		for _, d := range diffs {
+			fm[d.Path] = d
+		}
+		p.mu.Lock()
+		p.meta = fresh
+		p.fastFiles = fm
+		p.fastOrder = diffs
+		p.fastCache = map[string][]byte{}
+		p.mu.Unlock()
+		return "refreshed PR from forge API", nil
+	}
 	fg := p.git()
 
 	if gitHasUncommittedChanges(worktree) {
@@ -837,8 +874,12 @@ func (p *prSession) refreshDiffBase() {
 // would act on those, not on what is checked out.
 func (p *prSession) Rewritten() bool {
 	p.mu.Lock()
+	fast := p.fastMode
 	worktree, head := p.worktree, p.remoteHead()
 	p.mu.Unlock()
+	if fast {
+		return false
+	}
 	return validSHA(head) && !gitIsAncestor(worktree, head, "HEAD")
 }
 
@@ -851,11 +892,15 @@ func (p *prSession) Rewritten() bool {
 // are refused rather than silently discarded.
 func (p *prSession) Push(force bool) error {
 	p.mu.Lock()
+	fast := p.fastMode
 	worktree := p.worktree
 	cloneURL, headRef := p.meta.HeadRepoCloneURL, p.meta.HeadRef
 	token := p.token
 	lease := p.remoteHead()
 	p.mu.Unlock()
+	if fast {
+		return errors.New("push requires a local checkout; click 'Checkout locally' first")
+	}
 	if force && !validSHA(lease) {
 		return errors.New("can't force-push: the PR head this checkout started from is unknown")
 	}
@@ -1044,6 +1089,28 @@ func (p *prSession) computeFileHashesLocked(files map[string]string) map[string]
 	return out
 }
 
+func (p *prSession) StoreRangeDiffs(base, head string, diffs []PRFileDiff) {
+	if p == nil || base == "" || head == "" {
+		return
+	}
+	m := make(map[string]PRFileDiff, len(diffs))
+	for _, d := range diffs {
+		m[strings.TrimPrefix(strings.ReplaceAll(d.Path, "\\", "/"), "/")] = d
+	}
+	p.mu.Lock()
+	if p.rangeCache == nil {
+		p.rangeCache = map[string]map[string]PRFileDiff{}
+	}
+	if len(p.rangeCache) >= 16 {
+		for k := range p.rangeCache {
+			delete(p.rangeCache, k)
+			break
+		}
+	}
+	p.rangeCache[base+".."+head] = m
+	p.mu.Unlock()
+}
+
 func (p *prSession) IncrementalDiff(base, head, rel string) (PRFileDiff, bool) {
 	if p == nil {
 		return PRFileDiff{}, false
@@ -1051,8 +1118,8 @@ func (p *prSession) IncrementalDiff(base, head, rel string) (PRFileDiff, bool) {
 	rel = strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "/")
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.incrementalBase == base && p.incrementalHead == head && p.incrementalFiles != nil {
-		d, ok := p.incrementalFiles[rel]
+	if m := p.rangeCache[base+".."+head]; m != nil {
+		d, ok := m[rel]
 		return d, ok
 	}
 	return PRFileDiff{}, false
@@ -1158,15 +1225,7 @@ func (s *Server) handlePRIncremental(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusBadGateway, err.Error())
 			return
 		}
-		m := make(map[string]PRFileDiff, len(diffs))
-		for _, d := range diffs {
-			m[d.Path] = d
-		}
-		p.mu.Lock()
-		p.incrementalBase = base
-		p.incrementalHead = head
-		p.incrementalFiles = m
-		p.mu.Unlock()
+		p.StoreRangeDiffs(base, head, diffs)
 		if diffs == nil {
 			diffs = []PRFileDiff{}
 		}
@@ -1286,22 +1345,38 @@ func (s *Server) handlePRCheckoutLocal(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	newRoot := s.pr.Root()
+	s.pr.mu.Lock()
+	newRoot := s.pr.worktree
+	diffBase := s.pr.diffBase
+	headSHA := s.pr.meta.HeadSHA
+	localRepo := s.pr.srcRepo
+	sparseMode := s.pr.sparseMode
+	s.pr.mu.Unlock()
+
 	s.ix.SwitchRoot(newRoot)
-	s.setPRRefs(s.pr.diffBase, s.pr.meta.HeadSHA)
-	s.ix.SetDiffBase(s.pr.diffBase)
-	s.ix.SetPRHead(s.pr.meta.HeadSHA)
-	s.ix.SetPushedHead(s.pr.meta.HeadSHA)
+	s.setPRRefs(diffBase, headSHA)
+	s.ix.SetDiffBase(diffBase)
+	s.ix.SetPRHead(headSHA)
+	s.ix.SetPushedHead(headSHA)
 	s.ix.Build()
 	if s.gitWatcher != nil {
-		s.gitWatcher.Trigger()
+		s.gitWatcher.SetRoot(newRoot)
+	}
+	if s.lsp != nil {
+		s.lsp.SetRoot(newRoot)
+	}
+	if s.agent != nil {
+		s.agent.SetRoot(newRoot)
+	}
+	if s.threads != nil {
+		s.threads.SetRoot(newRoot)
 	}
 	writeJSON(w, map[string]any{
 		"ok":         true,
 		"fastMode":   false,
 		"root":       newRoot,
-		"localRepo":  s.pr.srcRepo,
-		"sparseMode": s.pr.sparseMode,
+		"localRepo":  localRepo,
+		"sparseMode": sparseMode,
 	})
 }
 

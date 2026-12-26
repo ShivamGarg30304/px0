@@ -808,7 +808,7 @@ export function initThreads() {
       rev.disabled = true;
       apiPostJson('/api/threads/revert', { id: thr.cur.id, turn: turnId })
         .then(updated => {
-          thr.cur = updated;
+          thr.cur = updated.thread || updated;
           thrRenderState();
           reloadWorkspace(null, 'Reverted turn #' + turnId);
           showToast('✓', 'Reverted turn #' + turnId, 2500);

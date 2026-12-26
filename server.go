@@ -1607,7 +1607,16 @@ func (s *Server) handleRaw(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleFastPRFile(w http.ResponseWriter, r *http.Request, rel string) {
 	q := r.URL.Query()
-	fd, hasDiff := s.pr.FastDiff(rel)
+	ref := strings.TrimSpace(q.Get("ref"))
+	base := strings.TrimSpace(q.Get("base"))
+	var fd PRFileDiff
+	var hasDiff bool
+	if base != "" && ref != "" {
+		fd, hasDiff = s.pr.IncrementalDiff(base, ref, rel)
+	}
+	if !hasDiff {
+		fd, hasDiff = s.pr.FastDiff(rel)
+	}
 	if hasDiff && fd.Status == "D" {
 		d := render.NewDoc("", rel)
 		writeJSON(w, map[string]any{
@@ -1624,7 +1633,7 @@ func (s *Server) handleFastPRFile(w http.ResponseWriter, r *http.Request, rel st
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	data, err := s.pr.FastFileContent(ctx, rel)
+	data, err := s.pr.FastFileContentAt(ctx, ref, rel)
 	if err != nil {
 		if hasDiff && fd.Patch != "" {
 			d := render.NewDoc("", rel)
@@ -1907,12 +1916,23 @@ func (s *Server) handleGutter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var added, modified, deleted []int
+	q := r.URL.Query()
+	ref := strings.TrimSpace(q.Get("ref"))
+	base := strings.TrimSpace(q.Get("base"))
 	if s.pr != nil && s.pr.IsFast() {
-		if fd, ok := s.pr.FastDiff(rel); ok {
+		if base != "" && ref != "" {
+			if fd, ok := s.pr.IncrementalDiff(base, ref, rel); ok {
+				added, modified, deleted = parsePatchGutter(fd.Patch)
+			}
+		} else if fd, ok := s.pr.FastDiff(rel); ok {
 			added, modified, deleted = parsePatchGutter(fd.Patch)
 		}
-	} else if ref := r.URL.Query().Get("ref"); ref != "" {
-		added, modified, deleted = gitHunksCommit(s.ix.Root(), rel, ref)
+	} else if ref != "" {
+		if base != "" && validGitRef(base) && validGitRef(ref) {
+			added, modified, deleted = parsePatchGutter(gitDiffBetween(s.ix.Root(), rel, base, ref))
+		} else {
+			added, modified, deleted = gitHunksCommit(s.ix.Root(), rel, ref)
+		}
 	} else {
 		added, modified, deleted = gitHunksAgainst(s.ix.Root(), rel, s.getDiffBase())
 	}
@@ -2136,6 +2156,23 @@ func (s *Server) subscribeStreamFeeds(r *http.Request, w io.Writer, flusher http
 
 // handleGitRefresh triggers an immediate git status check and returns the latest git summary.
 func (s *Server) handleGitRefresh(w http.ResponseWriter, r *http.Request) {
+	if s.pr != nil && s.pr.IsFast() {
+		count, files, statuses, dirtyDirs := s.ix.VirtualGitSnapshot()
+		if files == nil {
+			files = []string{}
+		}
+		if statuses == nil {
+			statuses = map[string]string{}
+		}
+		writeJSON(w, GitStatusPayload{
+			Git:        true,
+			GitChanges: count,
+			GitFiles:   files,
+			Statuses:   statuses,
+			DirtyDirs:  dirtyDirs,
+		})
+		return
+	}
 	if s.gitWatcher != nil {
 		payload := s.gitWatcher.Refresh()
 		writeJSON(w, payload)
@@ -2388,7 +2425,11 @@ func (s *Server) handleGitPull(w http.ResponseWriter, r *http.Request) {
 			fail(w, status, err.Error())
 			return
 		}
-		s.syncPRRefs()
+		if s.pr.IsFast() {
+			s.ix.LoadVirtualPRFiles(s.pr.FastFiles())
+		} else {
+			s.syncPRRefs()
+		}
 		writeJSON(w, map[string]any{"ok": true, "message": info})
 		return
 	}
@@ -2477,8 +2518,12 @@ func (s *Server) prSyncState(fetch bool) (gitSyncState, error) {
 	p := s.pr
 	root := s.ix.Root()
 	p.mu.Lock()
+	fast := p.fastMode
 	st := gitSyncState{PR: p.meta.Number, Branch: p.meta.HeadRef, Upstream: p.meta.BaseRef, ontoRef: prBaseRef(p.meta.Number)}
 	p.mu.Unlock()
+	if fast {
+		return st, nil
+	}
 	st.InProgress = gitOpInProgress(root)
 	if st.InProgress != "" {
 		st.Code = "in-progress"
@@ -3009,13 +3054,9 @@ func (s *Server) handleCompareFiles(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusBadGateway, err.Error())
 			return
 		}
-		s.pr.mu.Lock()
-		s.pr.incrementalBase = base
-		s.pr.incrementalHead = head
-		s.pr.incrementalFiles = make(map[string]PRFileDiff, len(diffs))
+		s.pr.StoreRangeDiffs(base, head, diffs)
 		files := make([]CommitFile, 0, len(diffs))
 		for _, d := range diffs {
-			s.pr.incrementalFiles[d.Path] = d
 			files = append(files, CommitFile{
 				Path:   d.Path,
 				Status: d.Status,
@@ -3025,7 +3066,6 @@ func (s *Server) handleCompareFiles(w http.ResponseWriter, r *http.Request) {
 				Binary: d.Binary,
 			})
 		}
-		s.pr.mu.Unlock()
 		writeJSON(w, map[string]any{"base": base, "head": head, "files": files})
 		return
 	}

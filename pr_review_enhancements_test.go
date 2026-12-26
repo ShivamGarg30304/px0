@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -334,4 +335,209 @@ func TestUnderstandingPromptIncludesPRDiff(t *testing.T) {
 			t.Errorf("prompt missing %q", want)
 		}
 	}
+}
+
+func TestFastPRModeAuditFixes(t *testing.T) {
+	orig := githubHTTPClient.Transport
+	defer func() { githubHTTPClient.Transport = orig }()
+	githubHTTPClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/o/r/pulls/11":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"number":11,"title":"Fast Audit PR","state":"open","user":{"login":"ana"},"base":{"ref":"main"},"head":{"ref":"feat","sha":"sha2"}}`)), Header: make(http.Header)}, nil
+		case "/repos/o/r":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"permissions":{"push":true}}`)), Header: make(http.Header)}, nil
+		case "/repos/o/r/pulls/11/files":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`[
+				{"filename":"main.go","status":"modified","additions":2,"deletions":0,"patch":"@@ -1 +1,3 @@\n package main\n+var a = 1\n+var b = 2"}
+			]`)), Header: make(http.Header)}, nil
+		case "/repos/o/r/contents/main.go":
+			ref := req.URL.Query().Get("ref")
+			body := "package main\nvar a = 1\nvar b = 2\n"
+			if ref == "sha1" {
+				body = "package main\nvar a = 1\n"
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+		default:
+			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("404")), Header: make(http.Header)}, nil
+		}
+	})
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("GITHUB_TOKEN", "tok")
+
+	tg := PRTarget{Provider: "github", Host: "github.com", Owner: "o", Repo: "r", Number: 11, URL: "https://github.com/o/r/pull/11"}
+	pr, err := openFastPR(context.Background(), &GitHubProvider{}, tg, nil)
+	if err != nil {
+		t.Fatalf("openFastPR: %v", err)
+	}
+	defer pr.Close()
+
+	// 1. Rewritten() must be false in -fast mode (must not block Approve/Merge with 409).
+	if pr.Rewritten() {
+		t.Fatal("expected pr.Rewritten() == false in -fast mode")
+	}
+
+	ix := NewIndex(pr.Root())
+	ix.LoadVirtualPRFiles(pr.FastFiles())
+	gw := NewGitWatcher(ix)
+	s := NewServer(ix, nil)
+	s.gitWatcher = gw
+	s.SetPR(pr)
+
+	// 2. GitWatcher.Subscribe() and /api/git/refresh preserve git:true + PR statuses.
+	ch, unsub := gw.Subscribe()
+	defer unsub()
+	select {
+	case msg := <-ch:
+		raw := string(msg)
+		idx := strings.Index(raw, "data: ")
+		if idx < 0 {
+			t.Fatalf("unexpected SSE payload: %q", raw)
+		}
+		payload := strings.TrimSpace(raw[idx+len("data: "):])
+		var ev struct {
+			Git      bool              `json:"git"`
+			Statuses map[string]string `json:"statuses"`
+		}
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			t.Fatalf("unmarshal git watcher payload: %v (raw=%q)", err, raw)
+		}
+		if !ev.Git || ev.Statuses["main.go"] != "M" {
+			t.Fatalf("expected virtual PR git payload, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial GitWatcher payload")
+	}
+
+	code, refresh := get(t, s, "/api/git/refresh")
+	if code != 200 || refresh["git"] != true {
+		t.Fatalf("/api/git/refresh in -fast mode = %d %v", code, refresh)
+	}
+
+	// 3. /api/git/sync-state does not report rewritten:true in -fast mode.
+	code, syncState := get(t, s, "/api/git/sync-state")
+	if code != 200 || syncState["rewritten"] == true {
+		t.Fatalf("/api/git/sync-state in -fast mode = %d %v", code, syncState)
+	}
+
+	// 4. Multiple compare ranges do not clobber each other in rangeCache.
+	pr.StoreRangeDiffs("sha1", "sha2", []PRFileDiff{{
+		Path:   "main.go",
+		Status: "M",
+		Patch:  "@@ -1,2 +1,3 @@\n package main\n var a = 1\n+var b = 2",
+	}})
+	pr.StoreRangeDiffs("sha0", "sha1", []PRFileDiff{{
+		Path:   "other.go",
+		Status: "A",
+		Patch:  "@@ -0,0 +1 @@\n+package other",
+	}})
+	if d, ok := pr.IncrementalDiff("sha1", "sha2", "main.go"); !ok || !strings.Contains(d.Patch, "+var b = 2") {
+		t.Fatalf("sha1..sha2 range was clobbered: ok=%v diff=%+v", ok, d)
+	}
+	if d, ok := pr.IncrementalDiff("sha0", "sha1", "other.go"); !ok || !strings.Contains(d.Patch, "+package other") {
+		t.Fatalf("sha0..sha1 range missing: ok=%v diff=%+v", ok, d)
+	}
+
+	// 5. /api/gutter respects base & ref in -fast mode.
+	code, gutter := get(t, s, "/api/gutter?path=main.go&base=sha1&ref=sha2")
+	if code != 200 || gutter["available"] != true {
+		t.Fatalf("/api/gutter in -fast mode = %d %v", code, gutter)
+	}
+	added, _ := gutter["added"].([]any)
+	if len(added) != 1 || added[0].(float64) != 3 {
+		t.Fatalf("expected added=[3] from sha1..sha2 gutter, got %v", gutter)
+	}
+
+	// 6. /api/file respects ref & base in -fast mode (fetches at ref=sha1, 23 bytes vs 33 bytes at head).
+	code, fileResp := get(t, s, "/api/file?path=main.go&base=sha0&ref=sha1")
+	if code != 200 || fileResp["size"].(float64) != 23 {
+		t.Fatalf("/api/file at ref=sha1 = %d %v", code, fileResp)
+	}
+}
+
+func TestLocalGutterWithBaseAndRef(t *testing.T) {
+	if !gitInstalled() {
+		t.Skip("git not installed")
+	}
+	dir := t.TempDir()
+	t.Cleanup(func() {
+		filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+			if err == nil {
+				_ = os.Chmod(p, 0o700)
+			}
+			return nil
+		})
+	})
+	gitTestRun(t, dir, "init", "-q", "-b", "main")
+	for _, cfg := range [][2]string{{"user.email", "t@example.com"}, {"user.name", "T"}, {"commit.gpgsign", "false"}} {
+		gitTestRun(t, dir, "config", cfg[0], cfg[1])
+	}
+	os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\nvar x = 1\n"), 0o644)
+	gitTestRun(t, dir, "add", ".")
+	gitTestRun(t, dir, "commit", "-qm", "c1")
+	c1 := strings.TrimSpace(gitTestRun(t, dir, "rev-parse", "HEAD"))
+
+	os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\nvar x = 1\nvar y = 2\n"), 0o644)
+	gitTestRun(t, dir, "add", ".")
+	gitTestRun(t, dir, "commit", "-qm", "c2")
+	c2 := strings.TrimSpace(gitTestRun(t, dir, "rev-parse", "HEAD"))
+
+	ix := NewIndex(dir)
+	ix.Build()
+	s := NewServer(ix, nil)
+
+	code, gutter := get(t, s, "/api/gutter?path=a.go&base="+c1+"&ref="+c2)
+	if code != 200 || gutter["available"] != true {
+		t.Fatalf("/api/gutter base..ref = %d %v", code, gutter)
+	}
+	added, _ := gutter["added"].([]any)
+	if len(added) != 1 || added[0].(float64) != 3 {
+		t.Fatalf("expected added=[3], got %v", gutter)
+	}
+}
+
+func TestVerifyCancelExitCode(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ix := NewIndex(dir)
+	s := NewServer(ix, nil)
+
+	sleepCmd := "sleep 10"
+	if runtime.GOOS == "windows" {
+		sleepCmd = "powershell -NoProfile -Command Start-Sleep -Seconds 10"
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/verify/run", strings.NewReader(`{"command":"`+sleepCmd+`"}`))
+	req.Host = "127.0.0.1:7777"
+	req.Header.Set("Origin", "http://127.0.0.1:7777")
+	s.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("/api/verify/run status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Wait briefly for process to start, then cancel.
+	time.Sleep(150 * time.Millisecond)
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/api/verify/cancel", strings.NewReader(`{}`))
+	req2.Host = "127.0.0.1:7777"
+	req2.Header.Set("Origin", "http://127.0.0.1:7777")
+	s.ServeHTTP(rec2, req2)
+	if rec2.Code != 200 {
+		t.Fatalf("/api/verify/cancel status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := s.verify.Snapshot()
+		if !snap.Running {
+			if snap.ExitCode != 130 || snap.Error != "cancelled" {
+				t.Fatalf("expected exitCode=130 error=cancelled, got %+v", snap)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("cancelled verify command did not terminate promptly")
 }
